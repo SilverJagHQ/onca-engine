@@ -4,9 +4,13 @@ pub mod affinity;
 pub mod memory;
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
+use libc::os::fd::{BorrowedFd, RawFd};
+use libc::os::fs::MetadataExt;
+use std::ffi::c_int;
 use std::io;
-use std::os::fd::{BorrowedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -14,8 +18,8 @@ use crate::process::{
     Audit, Descriptor, DescriptorKind, FileId, Footprint, Identity, InUse, Process, Region, State,
     Thread, Usage,
 };
-use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap, page_size};
+use crate::socket::{InternetSocket, Peer, TcpState};
+use crate::system::{CpuTicks, Memory, Swap};
 
 /// `/proc/<pid>/stat` from the state onwards, split on whitespace.
 ///
@@ -140,34 +144,33 @@ pub fn process(pid: i32) -> Option<Process> {
     })
 }
 
-/// The sizes `statm` gives, with the peak from `status`.
-fn footprint_from(statm: &str, status: &str) -> Footprint {
-    let mut pages = statm
-        .split_whitespace()
-        .map(|word| word.parse::<u64>().unwrap_or(0));
-    let page = page_size();
-    let virtual_size = pages.next().unwrap_or(0) * page;
-    let resident_size = pages.next().unwrap_or(0) * page;
-    let shared_size = pages.next().unwrap_or(0) * page;
+/// The sizes in `status`, which are in KiB.
+///
+/// XNU charges a task for its anonymous memory whether it is private, shared or
+/// compressed, and for its page tables, but not for file pages, so `RssFile` is
+/// what stays out.
+// FIXME (ACCURACY): `VmSwap` leaves out swapped-out shared memory, which only
+// `smaps_rollup` counts, by walking every page table.
+fn footprint_from(status: &str) -> Footprint {
+    let bytes = |key| status_number(status, key) * 1024;
+    let resident_size = bytes("VmRSS:");
     Footprint {
-        virtual_size,
+        virtual_size: bytes("VmSize:"),
         resident_size,
-        resident_peak: (status_number(status, "VmHWM:") * 1024).max(resident_size),
-        shared_size,
+        resident_peak: bytes("VmHWM:").max(resident_size),
+        phys_footprint: bytes("RssAnon:") + bytes("RssShmem:") + bytes("VmSwap:") + bytes("VmPTE:"),
     }
 }
 
 pub fn footprint(pid: i32) -> Option<Footprint> {
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    Some(footprint_from(&statm, &status))
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    Some(footprint_from(&status))
 }
 
 pub fn usage(pid: i32) -> Option<Usage> {
     let stat = Stat::read(&format!("/proc/{pid}/stat"))?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
-    let footprint = footprint_from(&statm, &status);
+    let footprint = footprint_from(&status);
     // Unreadable for a process that changed credentials, which leaves the
     // counters at zero rather than refusing the whole answer.
     let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
@@ -179,7 +182,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         virtual_size: footprint.virtual_size,
         resident_size: footprint.resident_size,
         resident_peak: footprint.resident_peak,
-        shared_size: footprint.shared_size,
+        phys_footprint: footprint.phys_footprint,
         user_ns: ticks_to_ns(stat.num(14)),
         system_ns: ticks_to_ns(stat.num(15)),
         minor_faults: stat.num(10).max(0) as u64,
@@ -253,10 +256,79 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/cmdline")).ok()
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    Ok(descriptors_in("/proc/self/fd")?
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    Ok(descriptors_in(&format!("/proc/{pid}/fd"))?
         .map(|(descriptor, _)| descriptor)
         .collect())
+}
+
+pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+    let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    let inode = target
+        .to_str()?
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .to_owned();
+    // The process's own tables, since it may have another network namespace.
+    ["tcp", "tcp6", "udp", "udp6"]
+        .into_iter()
+        .find_map(|table| {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok()?;
+            text.lines()
+                .skip(1)
+                .find_map(|line| socket_entry(line, &inode, table))
+        })
+}
+
+/// A `/proc/net/{tcp,tcp6,udp,udp6}` line, if it is `inode`'s.
+fn socket_entry(line: &str, inode: &str, table: &str) -> Option<InternetSocket> {
+    const LOCAL: usize = 1;
+    const REMOTE: usize = 2;
+    const STATE: usize = 3;
+    const INODE: usize = 9;
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    if *fields.get(INODE)? != inode {
+        return None;
+    }
+    let tcp = match table.starts_with("tcp") {
+        false => None,
+        // The kernel's `TCP_*`.
+        true => Some(match u8::from_str_radix(fields[STATE], 16).ok()? {
+            1 => TcpState::Established,
+            2 => TcpState::SynSent,
+            3 | 12 => TcpState::SynReceived,
+            4 => TcpState::FinWait1,
+            5 => TcpState::FinWait2,
+            6 => TcpState::TimeWait,
+            8 => TcpState::CloseWait,
+            9 => TcpState::LastAck,
+            10 => TcpState::Listen,
+            11 => TcpState::Closing,
+            _ => TcpState::Closed,
+        }),
+    };
+    Some(InternetSocket {
+        v6: table.ends_with('6'),
+        local: socket_address(fields[LOCAL])?,
+        remote: socket_address(fields[REMOTE])?,
+        tcp,
+    })
+}
+
+/// `address:port` as `/proc/net` prints it: the address as host-order words of
+/// network-order bytes, the port as a number.
+fn socket_address(text: &str) -> Option<SocketAddr> {
+    let (address, port) = text.split_once(':')?;
+    let mut bytes = Vec::with_capacity(16);
+    for at in (0..address.len()).step_by(8) {
+        let word = u32::from_str_radix(address.get(at..at + 8)?, 16).ok()?;
+        bytes.extend_from_slice(&word.to_ne_bytes());
+    }
+    let ip = match <[u8; 4]>::try_from(bytes.as_slice()) {
+        Ok(v4) => IpAddr::from(v4),
+        Err(_) => IpAddr::from(<[u8; 16]>::try_from(bytes.as_slice()).ok()?).to_canonical(),
+    };
+    Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
 }
 
 /// The descriptors a `/proc/<pid>/fd` directory lists, each with its entry
@@ -403,11 +475,26 @@ pub fn memory() -> Memory {
 
 pub fn cpu_ticks() -> CpuTicks {
     let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let Some(totals) = text.lines().find_map(|line| line.strip_prefix("cpu ")) else {
-        return CpuTicks::default();
-    };
-    // `user nice system idle ...`, in that order.
-    let mut fields = totals
+    text.lines()
+        .find_map(|line| line.strip_prefix("cpu "))
+        .map(ticks)
+        .unwrap_or_default()
+}
+
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let each = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("cpu")?.split_once(' '))
+        .filter(|(number, _)| !number.is_empty())
+        .map(|(_, fields)| ticks(fields))
+        .collect();
+    Some(each)
+}
+
+/// A `/proc/stat` line's `user nice system idle ...`, in that order.
+fn ticks(fields: &str) -> CpuTicks {
+    let mut fields = fields
         .split_whitespace()
         .map(|field| field.parse::<u64>().unwrap_or(0));
     let mut next = || fields.next().unwrap_or(0);
@@ -527,6 +614,30 @@ pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
 }
 
+pub fn reflink(source: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
+    use libc::os::fd::AsRawFd;
+    // `_IOW(0x94, 9, int)`, from <linux/fs.h>.
+    const FICLONE: u32 = 0x4004_9409;
+    let from = std::fs::File::open(source)?;
+    let to = std::fs::File::create_new(dest)?;
+    // SAFETY: two descriptors this function owns; FICLONE takes the source
+    // descriptor by value.
+    if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    libc::os::fs::remove_file(dest)?;
+    Err(error)
+}
+
+pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
+    // SAFETY: takes no pointer.
+    match unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset, length) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__errno_location() }
@@ -623,6 +734,20 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENODATA)
 }
 
+pub fn hardware_address(name: &std::ffi::CStr) -> Option<[u8; 6]> {
+    let path = std::path::Path::new("/sys/class/net")
+        .join(name.to_str().ok()?)
+        .join("address");
+    let text = std::fs::read_to_string(path).ok()?;
+    let octets: Vec<u8> = text
+        .trim()
+        .split(':')
+        .map(|octet| u8::from_str_radix(octet, 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    octets.try_into().ok()
+}
+
 /// What `/sys/class/net/<name>` says carries the interface.
 pub fn link_medium(name: &std::ffi::CStr) -> Option<crate::net::Link> {
     use crate::net::Link;
@@ -666,4 +791,112 @@ pub fn enter_total_store_order() -> bool {
     // SAFETY: as above.
     let model = unsafe { libc::prctl(PR_GET_MEM_MODEL, UNUSED, UNUSED, UNUSED, UNUSED) };
     set == 0 && model as libc::c_ulong == PR_SET_MEM_MODEL_TSO
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    /// A `status` with a different figure in every field, so that a sum which
+    /// takes a wrong one cannot come out right.
+    const STATUS: &str = "\
+Name:\tguest
+VmPeak:\t    9000 kB
+VmSize:\t    8000 kB
+VmHWM:\t    1200 kB
+VmRSS:\t    1110 kB
+RssAnon:\t     600 kB
+RssFile:\t     500 kB
+RssShmem:\t      10 kB
+VmPTE:\t      40 kB
+VmSwap:\t       0 kB
+HugetlbPages:\t       0 kB
+";
+
+    #[test]
+    fn file_pages_are_resident_and_not_charged() {
+        assert_eq!(
+            footprint_from(STATUS),
+            Footprint {
+                virtual_size: 8000 * 1024,
+                resident_size: 1110 * 1024,
+                resident_peak: 1200 * 1024,
+                phys_footprint: 650 * 1024,
+            }
+        );
+        let more_files = STATUS
+            .replace("1110 kB", "2110 kB")
+            .replace(" 500 kB", "1500 kB");
+        let more = footprint_from(&more_files);
+        assert_eq!(more.resident_size, 2110 * 1024);
+        assert_eq!(more.phys_footprint, 650 * 1024);
+    }
+
+    #[test]
+    fn swapping_memory_out_moves_it_from_resident_and_leaves_the_charge() {
+        let swapped = STATUS
+            .replace("1110 kB", "810 kB")
+            .replace(" 600 kB", " 300 kB")
+            .replace("VmSwap:\t       0 kB", "VmSwap:\t     300 kB");
+        let (before, after) = (footprint_from(STATUS), footprint_from(&swapped));
+        assert_eq!(after.resident_size, before.resident_size - 300 * 1024);
+        assert_eq!(after.phys_footprint, before.phys_footprint);
+    }
+
+    /// A zombie's `status` has none of the memory fields.
+    #[test]
+    fn a_status_without_memory_fields_reads_zero() {
+        assert_eq!(
+            footprint_from("Name:\tgone\nState:\tZ (zombie)\n"),
+            Footprint::default()
+        );
+    }
+
+    /// The kernel's own figures: a touched shared object is charged, and the
+    /// clean pages of a file are not.
+    #[test]
+    fn a_shared_object_is_charged_and_a_clean_file_is_not() {
+        const LEN: usize = 64 << 20;
+        /// Other tests allocate and free meanwhile, by far less than this.
+        const MARGIN: u64 = LEN as u64 / 4;
+
+        let charged_for = |fd: RawFd| {
+            let before = footprint(crate::process::me()).unwrap();
+            // SAFETY: a new mapping of `LEN` bytes of a live descriptor.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    LEN,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED | libc::MAP_POPULATE,
+                    fd,
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            let after = footprint(crate::process::me()).unwrap();
+            // SAFETY: the mapping just made, which nothing refers to.
+            unsafe { libc::munmap(base, LEN) };
+            assert!(
+                after.resident_size > before.resident_size + LEN as u64 - MARGIN,
+                "the mapping is resident"
+            );
+            after.phys_footprint.saturating_sub(before.phys_footprint)
+        };
+
+        let object = crate::memory::object(LEN as u64).unwrap();
+        assert!(charged_for(object.as_raw_fd()) > LEN as u64 - MARGIN);
+
+        // Beside the test binary, because the temporary directory may be a
+        // tmpfs, whose files are shared memory to the kernel.
+        let path = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("starnix-footprint-{}", std::process::id()));
+        std::fs::write(&path, vec![1u8; LEN]).unwrap();
+        let file = std::fs::File::open(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(charged_for(file.unwrap().as_raw_fd()) < MARGIN);
+    }
 }

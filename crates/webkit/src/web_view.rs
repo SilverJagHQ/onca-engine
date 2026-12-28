@@ -1232,20 +1232,28 @@ unsafe extern "C" fn init_with_frame_configuration(
     if bridge.is_none()
         && let Some(engine) = engine::get()
     {
-        // SAFETY: a configuration, made or retained above.
-        gtk = unsafe { make_gtk_view(engine, configuration, id) };
-        if !gtk.is_null() {
-            window = make_window(
-                engine,
-                gtk,
-                frame.size.width.round() as c_int,
-                frame.size.height.round() as c_int,
-            );
-            if window.is_none() {
-                engine::warn_once(
-                    "a web view's GTK window has no Wayland surface; it will not show",
+        // WebKit can probe EGL and Vulkan in g_object_new before GTK
+        // probes Vulkan again when it realizes the window.
+        if let Err(error) = engine::with_large_stack(|| {
+            // SAFETY: a configuration, made or retained above.
+            gtk = unsafe { make_gtk_view(engine, configuration, id) };
+            if !gtk.is_null() {
+                window = make_window(
+                    engine,
+                    gtk,
+                    frame.size.width.round() as c_int,
+                    frame.size.height.round() as c_int,
                 );
+                if window.is_none() {
+                    engine::warn_once(
+                        "a web view's GTK window has no Wayland surface; it will not show",
+                    );
+                }
             }
+        }) {
+            engine::warn_once(&format!(
+                "could not allocate a larger stack for WebKit: {error}"
+            ));
         }
     }
     let (window, surface) = window.unwrap_or((std::ptr::null_mut(), 0));
@@ -1443,6 +1451,7 @@ pub fn tick(engine: &Engine) {
                 let kind = match picture.picture {
                     appkit::backing::Picture::Pixels(_) => "pixel",
                     appkit::backing::Picture::Dmabuf(_) => "dma-buf",
+                    appkit::backing::Picture::Rendered(_) => "OpenGL",
                 };
                 eprintln!(
                     "rosemary: webkit: view {id}: new {}x{} {kind} frame",
@@ -1707,7 +1716,10 @@ unsafe extern "C" fn load_file_url(receiver: Id, sel: Sel, url: Id, access: Id) 
 }
 
 fn file_within_access(file: &std::path::Path, root: &std::path::Path) -> bool {
-    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
+    let (Ok(file), Ok(root)) = (
+        libc::os::fs::canonicalize(file),
+        libc::os::fs::canonicalize(root),
+    ) else {
         return false;
     };
     file.is_file() && (file == root || (root.is_dir() && file.starts_with(root)))
@@ -2309,7 +2321,7 @@ mod tests {
         #[cfg(unix)]
         {
             let link = allowed.join("escape.html");
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            libc::os::fs::symlink(&outside, &link).unwrap();
             assert!(!file_within_access(&link, &allowed));
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -2318,6 +2330,14 @@ mod tests {
     #[test]
     #[ignore = "requires WebKitGTK and a private compositor; run alone"]
     fn load_request_sends_custom_headers_to_http_server() {
+        let thread = std::thread::Builder::new();
+        // Match the app fiber size only where WebKit can switch stacks.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let thread = thread.stack_size(256 * 1024);
+        thread.spawn(check_request_headers).unwrap().join().unwrap();
+    }
+
+    fn check_request_headers() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::time::{Duration, Instant};

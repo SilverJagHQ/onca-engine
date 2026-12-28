@@ -2123,7 +2123,7 @@ static NATIVE_HARD_BUDGET_REFUSALS: std::sync::atomic::AtomicUsize =
 /// qualify. Never replace an unreadable DMA-BUF with transparent pixels.
 #[cfg(target_os = "linux")]
 fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     #[cfg(test)]
     if TEST_BLOCK_LINEAR_DMA_FALLBACK.load(Ordering::Acquire) {
         return None;
@@ -2664,9 +2664,6 @@ fn stage_surface_native_source(
     // image: the import of it goes with the surface.
     let owned = (Arc::clone(&lease), Arc::clone(memory));
     gpu.one_shot_owned(owned, |device, cb, (lease, _)| unsafe {
-        // FIXME (ACCURACY): this reuses a cached dma-buf VkBuffer across CPU
-        // writes without a foreign queue ownership barrier or DMA_BUF_IOCTL_SYNC,
-        // which non-coherent GPUs or caches may need to see updated pages.
         device.cmd_copy_buffer_to_image(
             cb,
             buffer,
@@ -3158,7 +3155,7 @@ fn stage_native_scene_source_effective(
         let output =
             BackingImageLease::create_for_window(gpu, frame.window as usize, &description)?;
         let overlay = [appkit::backing::GpuOverlay {
-            picture: Arc::clone(picture),
+            picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(picture)),
             view: layer.id & !appkit::backing::NATIVE_SOURCE_BIT,
             rect: appkit::backing::Rect {
                 x: -i64::from(native.dma_sample.map_or(0, |sample| sample.crop_x)),
@@ -4308,21 +4305,21 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
 }
 
 impl Swapchain {
-    /// Move an obsolete direct drawable to its WSI submit fence so that a
-    /// source cannot be released while the GPU is still copying from it.
+    /// Return a replaced drawable if its copy has finished so a thread
+    /// in `nextDrawable` need not wait for the next poll.
     fn retire_direct(&mut self) {
         let Some(mut direct) = self.direct.take() else {
             return;
         };
         if let Some(slot) = direct.submitted_slot
             && self.frames[slot].submitted
+            && !matches!(self.gpu.fence_signaled(self.frames[slot].done), Ok(true))
         {
             debug_assert!(self.frames[slot].source.is_none());
             debug_assert!(self.frames[slot].backing.is_none());
             self.frames[slot].source = direct.owner.take();
             self.frames[slot].backing = direct.backing.take();
         }
-        // An unsubmitted drawable or a completed WSI copy is safe to release.
     }
 
     fn queue_direct(

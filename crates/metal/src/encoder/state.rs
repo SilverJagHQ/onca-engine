@@ -132,6 +132,27 @@ pub(super) unsafe extern "C" fn set_sampler<const STAGE: usize>(
     unsafe { EncoderHandle::of(receiver) }.set_sampler(STAGE, index, sampler);
 }
 
+/// `-setSamplerState:lodMinClamp:lodMaxClamp:atIndex:` and its per-stage
+/// spellings.
+pub(super) unsafe extern "C" fn set_sampler_clamped<const STAGE: usize>(
+    receiver: Id,
+    sel: Sel,
+    sampler: Id,
+    min: f32,
+    max: f32,
+    index: u64,
+) {
+    let sampler = match sampler.is_null() {
+        true => sampler,
+        // SAFETY: a sampler state of this crate's, which only this crate makes.
+        false => {
+            unsafe { object::body_ref::<SamplerState>(sampler) }.with_clamps(sampler, min, max)
+        }
+    };
+    // SAFETY: the plain setter's own arguments.
+    unsafe { set_sampler::<STAGE>(receiver, sel, sampler, index) };
+}
+
 pub(super) unsafe extern "C" fn set_stencil_reference(receiver: Id, _sel: Sel, value: u32) {
     // SAFETY: an encoder of this crate's.
     unsafe { EncoderHandle::of(receiver) }.emit(Op::SetStencilReference(value));

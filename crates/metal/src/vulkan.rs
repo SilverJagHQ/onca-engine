@@ -10,6 +10,8 @@ pub struct Adapter {
     pub handle: usize,
     pub name: String,
     pub recommended_working_set: u64,
+    /// Whether it draws with the CPU.
+    pub software: bool,
     pub target: metal_translate::TargetProfile,
     /// The logical device, created the first time a Metal object needs one.
     /// Enumerating adapters must stay cheap: a guest asks for the device list
@@ -197,6 +199,7 @@ fn initialize() -> Result<State, String> {
                     handle: handle.as_raw() as usize,
                     name,
                     recommended_working_set: recommended_working_set(&memory, budget.as_ref()),
+                    software: properties.device_type == vk::PhysicalDeviceType::CPU,
                     target,
                     gpu: OnceLock::new(),
                 },
@@ -379,7 +382,11 @@ fn load_entry() -> Result<(Entry, Option<CString>), String> {
         // that knows nothing of this instance and finds no surface functions.
         // Opening the same soname again hands back the copy loaded here.
         let mut failures = Vec::new();
-        for name in ["libvulkan.so.1", "libvulkan.so"] {
+        const NAMES: &[&str] = match cfg!(windows) {
+            true => &["vulkan-1.dll"],
+            false => &["libvulkan.so.1", "libvulkan.so"],
+        };
+        for name in NAMES {
             match load_library(std::ffi::OsStr::new(name)) {
                 Ok((entry, library)) => return Ok((entry, Some(library))),
                 Err(reason) => failures.push(reason),
@@ -559,6 +566,7 @@ fn query_target(
                 demote.shader_demote_to_helper_invocation == vk::TRUE;
         }
     }
+    target.shader_stencil_export = has_extension(extensions, ash::ext::shader_stencil_export::NAME);
     target
 }
 
@@ -596,6 +604,7 @@ fn target_profile(version: (u8, u8)) -> metal_translate::TargetProfile {
         multi_viewport: false,
         shader_output_viewport_index: false,
         demote_to_helper_invocation: false,
+        shader_stencil_export: false,
         group_non_uniform: false,
         image_1d: true,
         image_query: true,

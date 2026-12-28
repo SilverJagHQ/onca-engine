@@ -158,6 +158,9 @@ pub struct Gpu {
     /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
+    /// Whether an image in memory the driver has only just handed over reads as zeros,
+    /// as Metal promises and Vulkan does not.
+    fresh_images_are_zero: bool,
     /// Whether the device reports what each memory heap has left
     /// (`VK_EXT_memory_budget`).
     memory_budget: bool,
@@ -281,6 +284,8 @@ pub struct Gpu {
 /// What importing a dma-buf as an image takes.
 pub(crate) struct DmabufImport {
     pub memory_fd: ash::khr::external_memory_fd::Device,
+    /// Where the device can share semaphores too.
+    pub semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// Whether ownership comes from `VK_QUEUE_FAMILY_FOREIGN_EXT`, rather
     /// than the less specific `VK_QUEUE_FAMILY_EXTERNAL`.
     pub foreign: bool,
@@ -712,6 +717,9 @@ impl Gpu {
         if target.vulkan_version < (1, 2) && target.shader_output_viewport_index {
             enabled.push(ash::ext::shader_viewport_index_layer::NAME.as_ptr());
         }
+        if target.shader_stencil_export {
+            enabled.push(ash::ext::shader_stencil_export::NAME.as_ptr());
+        }
         if target.vulkan_version < (1, 3) && target.demote_to_helper_invocation {
             enabled.push(ash::ext::shader_demote_to_helper_invocation::NAME.as_ptr());
         }
@@ -836,6 +844,7 @@ impl Gpu {
             && has(ash::ext::image_drm_format_modifier::NAME)
             && (target.vulkan_version >= (1, 2) || has(ash::khr::image_format_list::NAME));
         let foreign = dmabuf && has(ash::ext::queue_family_foreign::NAME);
+        let semaphore_fd = dmabuf && has(ash::khr::external_semaphore_fd::NAME);
         if dmabuf {
             enabled.push(ash::khr::external_memory_fd::NAME.as_ptr());
             enabled.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
@@ -845,6 +854,9 @@ impl Gpu {
             }
             if foreign {
                 enabled.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+            }
+            if semaphore_fd {
+                enabled.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
             }
         }
         let host_import = has(ash::ext::external_memory_host::NAME);
@@ -956,6 +968,14 @@ impl Gpu {
         let unified_memory = unified_memory
             && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
 
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut versions = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // A Vulkan older than the structure leaves it as it is.
+        // SAFETY: the physical device belongs to this live instance; the chain lives here.
+        unsafe { instance.get_physical_device_properties2(physical, &mut versions) };
+        // Apple's drivers fill a private texture with magenta.
+        let fresh_images_are_zero = driver.driver_id != vk::DriverId::MOLTENVK;
+
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
                 .then(|| ash::khr::create_renderpass2::Device::new(instance, &device)),
@@ -966,6 +986,8 @@ impl Gpu {
             metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, &device),
+            semaphore_fd: semaphore_fd
+                .then(|| ash::khr::external_semaphore_fd::Device::new(instance, &device)),
             foreign,
             render_node,
         });
@@ -1016,6 +1038,7 @@ impl Gpu {
             memory,
             limits: properties.limits,
             unified_memory,
+            fresh_images_are_zero,
             memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),

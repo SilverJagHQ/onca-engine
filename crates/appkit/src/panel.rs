@@ -190,10 +190,7 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
         }
         (kind, filters, start)
     });
-    let window = crate::window::sdl_windows()
-        .first()
-        .copied()
-        .unwrap_or(std::ptr::null_mut());
+    let window = crate::dialog::parent();
     let Some(answer) = sdl3::dialog::show(kind, window, &filters, start.as_deref()) else {
         eprintln!(
             "rosemary: appkit: no file chooser is available ({}); the panel is answered as cancelled",
@@ -222,7 +219,7 @@ unsafe extern "C" fn run_modal(receiver: Id, _sel: Sel) -> i64 {
     let chosen: Vec<String> = paths
         .iter()
         .filter_map(|host| {
-            use std::os::unix::ffi::OsStrExt;
+            use libc::os::ffi::OsStrExt;
             let host = std::path::Path::new(std::ffi::OsStr::from_bytes(host));
             let guest = prefix::ns::to_guest(host).and_then(|g| g.to_str().map(str::to_owned));
             if guest.is_none() {

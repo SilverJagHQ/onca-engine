@@ -420,9 +420,9 @@ fn location(view: Id, event: Id) -> (f32, f32) {
     // `-convertPoint:fromView:` is the view's own.
     let point = unsafe {
         let location: unsafe extern "C" fn(Id, Sel) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let convert: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         convert(
             view,
             objc::sel::get("convertPoint:fromView:"),
@@ -820,6 +820,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn the_panel_is_shared_and_answers_the_colour_it_was_given() {
         crate::bootstrap();
         let class = objc::class::ptr(class(c"NSColorPanel")) as Id;

@@ -114,6 +114,8 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_LIBC` | `native` (macOS), `builtin` (other) | Select the libc shim implementation for guest imports. Guest-aware default modules remain active in both modes. |
 | `ROSEMARY_DEAD_FLAGS` | `0` | Enable Microlift's dead flag elimination pass. Improves performance in some applications, but not by a wide enough margin. **May have semantic accuracy bugs, use with extreme caution**. |
 | `ROSEMARY_TSO` | `1` (non-x86 hosts), `0` (x86 hosts) | Fence guest memory accesses so an AArch64 host keeps x86's total store order. Without it, lock-free guest code that publishes data with plain stores (Mono's class setup, for one) can see another thread's writes out of order; Subnautica aborts in Mono on `ac->rank` while loading the world. Where the host can run a thread under total store order in hardware (Apple silicon on an Asahi Linux kernel with `PR_SET_MEM_MODEL`), every guest thread does so and no fences are emitted; otherwise Rosemary uses barriers and, in tight AArch64 loops, acquire loads and release stores for naturally aligned scalar accesses. macOS offers no way to ask for the hardware mode outside Rosetta, except under the `rosemary-hv` hypervisor companion, whose `rosemary.hv.tso` sysctl Rosemary uses the same way (see `docs/design/hypervisor-companion.md`). `ROSEMARY_STATS` reports which memory model a run used. |
+| `ROSEMARY_FP_ENVIRONMENT` | `native` (AArch64 hosts), `emulated` (other) | (emulated) Who provides `MXCSR` to guest SSE. `native` runs guest code with its rounding and flush modes in the host's `FPCR`, and collects its exception flags from `FPSR`. `afp` also uses FEAT_AFP, on a CPU that has it (Apple M4, for one), which gives the host x86's NaNs, denormal handling and `min`/`max`: scalar SSE gets faster and the last inaccuracies go away, but every call into a host library costs about 20 ns more, and exits from translated code cost more too. `emulated` applies the rounding mode to conversions only, and never flushes denormals or sets a flag. Host code, signal handlers included, keeps its own modes in all three. Expect a separate code cache for each. |
+| `ROSEMARY_UNSAFE_SKIP_FP_RESET` | unset | **Unsafe.** (emulated, `native` or `afp` only) Leave guest floating-point modes in place when host code runs, to save resetting them. A comma-separated list of `mxcsr` (the rounding and flush modes and the exception flags, so a host `libm` rounds as the guest asked, but so does everything else on the thread) and `afp` (FEAT_AFP's modes, under which host scalar code computes different upper vector elements and NaNs). |
 | `ROSEMARY_PROC_TRANSLATED` | `1` | (emulated) Tell an x86-64 guest it runs under Rosetta 2, as on an Apple silicon Mac: `sysctl.proc_translated` reads 1, and the commpage and the process's `P_TRANSLATED` flag say so too. Set to `0` to hide all three, as on an Intel Mac. A program that chooses what to download by architecture, such as Roblox's installer, otherwise fetches an arm64-only build, which an x86-64 host cannot run. |
 | `ROSEMARY_CALL_RETURN` | `0` | Enable Microlift native call return support. Can improve performance in some applications - disabled by default as measurements were inconclusive and it is additional, complex code surface. |
 | `ROSEMARY_SIDE_STACK` | `0` | (emulated, AArch64 hosts) Predict guest returns with the CPU's own return predictor: each guest call is a host `bl` that also records its return address on a per-thread side stack, and each return is a `ret`. Replaces `ROSEMARY_CALL_RETURN` and `ROSEMARY_HOST_FRAMES`. Needs pinned links and link cells. Faster where returns are hard to predict, but slower on many small or deeply nested calls, so it is off by default. With `ROSEMARY_STATS`, also counts how many returns matched, which changes the generated code: take timings without it, and expect a separate code cache. |
@@ -128,7 +130,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_LINK_ROWS` | `65536` | Rows in each guest thread's block-link table, rounded up to a power of two (at least 256). A row lets translated code continue straight into the next region instead of exiting to the run loop, so a working set larger than the table shows up as `window miss(es)` and `indirect call` / `ret out of region` exits under `ROSEMARY_STATS`. 32 bytes a row, committed only where rows are written. |
 | `ROSEMARY_LINK_WAYS` | `4` | How many rows of the block-link table one guest address may occupy: `1`, `2` or `4`. Fewer ways let hot addresses that share a row evict each other on every transfer, which Mono's densely packed JIT code does as soon as ASLR overlaps it with another image modulo the table's span. Measure with `tools/unitybench`. |
 | `ROSEMARY_STRICT_IMPORTS` | `0` | Refuse to run a program that has unbound imports, rather than announcing them on stderr and running anyway. Unbound imports are always announced; this only decides whether they are fatal. |
-| `ROSEMARY_DISABLE_SANDBOX_SUPPORT_WARNING_THIS_IS_UNSAFE` | unset | **Unsafe.** Make `sandbox_init` and `sandbox_init_with_parameters` report success without confining anything, with a warning on stderr each time. By default they refuse with an error, since Rosemary cannot yet enforce a Seatbelt profile. For getting a program that insists on a sandbox (Firefox's child processes) running, for hosts without seccomp, and for debugging sandboxed processes with Rosemary's own tools. Never set it while opening untrusted content. |
+| `ROSEMARY_DISABLE_SANDBOX_SUPPORT_WARNING_THIS_IS_UNSAFE` | unset | **Unsafe.** Make `sandbox_init`, `sandbox_init_with_parameters` and `sandbox_apply` report success without confining anything, with a warning on stderr each time. By default a macOS host enforces the profile (see [Sandboxed programs](#sandboxed-programs)), and any other host refuses it with an error, since Rosemary cannot enforce one there. For running a program that insists on a sandbox on such a host, and for debugging sandboxed processes. Never set it while opening untrusted content. |
 | `ROSEMARY_NO_PASSTHROUGH` | `0` | (non-macOS) Never answer a guest import with a host library's symbol. Only what Rosemary implements (Darwin, the frameworks, the Objective-C runtime, the OpenGL bridge and other explicit shims) binds; everything else is reported unbound. Covers the program's link, `dlopen`ed images, `dlsym`, and `dlopen` of host libraries, which is refused. Use it to catch a guest silently bound to a coincidentally-named host function, such as the host's `libstdc++` in place of `libc++`. Combine with `ROSEMARY_STRICT_IMPORTS=1` to make any gap fatal. |
 | `ROSEMARY_SYSCALL_INTERPOSE` | `0` | (native mode, x86-64 Linux with glibc) Set to `1` to trap the raw `syscall` instructions guest code makes itself, rather than through a libc function, before they reach the host kernel under Darwin's numbering. Uses the kernel's syscall user dispatch (Linux 5.11 or later). A trapped call Rosemary does not translate fails with `ENOSYS`. Experimental and off by default: host code that makes raw syscalls outside libc while a guest thread is running can be trapped by mistake, until Rosemary switches the trap off at every guest-to-host boundary. Elsewhere, and in emulated mode, it has no effect. |
 | `ROSEMARY_SYSCALL_TRACE` | unset | (native mode, x86-64 Linux with glibc) The mode for which to trace system calls in. `unknown` logs only unknown syscalls, `all` logs every system call made. |
@@ -206,6 +208,43 @@ To run a guest in a prefix of its own for separate saves/preferences:
 
 ```sh
 ROSEMARY_PREFIX=~/prefixes/game rosemary run ~/games/Foo.app/Contents/MacOS/Foo
+```
+
+### Sandboxed programs
+
+On a macOS host, a program that confines itself with a Seatbelt profile
+(`sandbox_init` and its relatives, as browsers do for the processes that handle
+web content) is confined by the host's kernel. Rosemary rewrites the profile
+first, so that its rules name what the guest means by them:
+
+* a path is the prefix's file, whichever mount it is in, for `literal`,
+  `subpath`, `prefix` and `regex` filters alike;
+* a Mach service is one registered in the prefix, a preferences domain is the
+  prefix's property list, and a POSIX shared memory object is the guest's own;
+* programs the guest starts stay confined, and one that the profile does not
+  allow fails to start with `EPERM`.
+
+It adds the few things the runtime itself needs, such as its own libraries and
+the sockets that carry Mach messages, and denies the rest of the directory that
+Rosemary's processes share. A filter with no translation makes the call fail with an error
+that names it. What differs from a Mac:
+
+* A profile that allows reading every file also allows reading the host's, which
+  the prefix has at `/Volumes/Host`.
+* The runtime can read the host's system libraries, fonts, time zones and package
+  manager libraries, and some facts about the processor, so a guest can too.
+* The process list and preferences that the process server answers with are not
+  checked against the profile. The server does not let a confined program
+  shut it down, start applications its profile forbids, or read another
+  process's memory map.
+* A profile that lists the system calls it allows has to list those the runtime
+  makes. The kernel stops the program otherwise.
+* Compiled Metal shaders are not saved to the cache from inside a sandbox.
+
+To see what a profile denied, look in the host's log:
+
+```sh
+log stream --style compact --predicate 'sender == "Sandbox"'
 ```
 
 ### The Darwin base

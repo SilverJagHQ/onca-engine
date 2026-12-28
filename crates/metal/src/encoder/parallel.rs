@@ -90,6 +90,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             retained_set: AddressSet::default(),
             arena: UploadArena::default(),
             snapshots: Vec::new(),
+            surface_writes: Vec::new(),
             framebuffers: Vec::new(),
             secondaries: Vec::new(),
             secondary: true,
