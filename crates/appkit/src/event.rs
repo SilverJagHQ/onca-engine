@@ -456,6 +456,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 if let Some(name) = window::window_state_changed(object) {
                     post_for(object, name);
                 }
+                window::dispatch_pending_fullscreen(object);
             }
         }
         // A program that keeps its own copy of where its window is - a Win32
@@ -505,9 +506,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if !object.is_null() {
                 window::size_settled(object);
                 // SAFETY: object resolves this SDL window's live NSWindow.
-                window::refresh_idle_opengl_clip(unsafe { window::sdl_window(object) });
+                let sdl = unsafe { window::sdl_window(object) };
+                window::refresh_idle_opengl_clip(sdl);
                 window::fit_content_view(object);
                 crate::decor::refresh_now();
+                window::notify_geometry_changed(sdl);
                 crate::screen::confine_pointer(object);
                 crate::screen::refresh_relative_pointer(window);
             }
@@ -537,6 +540,8 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 window::invalidate_titlebar_layout(object);
                 window::fit_content_view(object);
                 crate::decor::refresh_now();
+                // SAFETY: object resolves this SDL window's live NSWindow.
+                window::notify_geometry_changed(unsafe { window::sdl_window(object) });
             }
             post(window, window::DID_CHANGE_BACKING_PROPERTIES);
         }

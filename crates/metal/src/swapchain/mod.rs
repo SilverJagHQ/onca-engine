@@ -604,6 +604,55 @@ pub(super) fn request_overlay_redraw() {
     }
 }
 
+/// Wake the resize, compositor, and presentation loops immediately after a
+/// window fullscreen, maximize, resize, or backing-scale transition so an
+/// in-flight swapchain rebuild or deferred drawable never stalls waiting for
+/// another window event.
+pub(crate) fn notify_window_geometry_changed(window: sdl3::Window) {
+    let entry = SWAPCHAINS
+        .lock()
+        .expect("window swapchains")
+        .as_ref()
+        .and_then(|all| all.get(&(window as usize)).cloned());
+    let Some(entry) = entry else {
+        return;
+    };
+    if !entry.alive.load(Ordering::Acquire)
+        || entry.gpu.lost.load(Ordering::Acquire)
+        || entry.present_failure.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+    let live_extent = sdl3::video::presentation_window(window).and_then(|snapshot| {
+        let (w, h) = snapshot.pixel_size;
+        (w > 0 && h > 0).then_some(vk::Extent2D {
+            width: w as u32,
+            height: h as u32,
+        })
+    });
+    let (needs_rebuild, wake_compositor) = {
+        let mut state = entry.state.lock().expect("window swapchain");
+        let target = live_extent.unwrap_or(state.requested);
+        let needs_rebuild =
+            state.retired || state.pending_rebuild.is_some() || state.requested != target;
+        if needs_rebuild {
+            state.pending_rebuild = Some(target);
+        }
+        let wake_compositor = uses_layer_compositor(state.present_mode)
+            && (state.composite_dirty || state.direct.is_some());
+        (needs_rebuild, wake_compositor)
+    };
+    if needs_rebuild {
+        ensure_resize_worker(window as usize, &entry);
+        wake_resize_worker(&entry);
+    }
+    if wake_compositor {
+        ensure_layer_compositor_worker(window as usize, &entry);
+        wake_compositor_worker(&entry);
+    }
+    entry.gpu.presenter.notify_progress();
+}
+
 /// AppKit only transfers value snapshots. It never waits for an in-flight
 /// Vulkan frame or calls into the renderer with an Objective-C object alive.
 pub(crate) fn scene_changed(window: sdl3::Window, visible: Vec<appkit::view::MetalSceneLayer>) {
@@ -742,20 +791,33 @@ fn resize_worker(window: usize, entry: Arc<WindowSwapchain>) {
         let typed_device_loss = state.last_wsi_error.take() == Some(vk::Result::ERROR_DEVICE_LOST);
         match rebuilt {
             Ok(()) => {
+                // If the window resized again while the rebuild was running,
+                // keep the latest pixel extent queued so we coalesce cleanly.
+                let latest = state.live_extent();
+                if latest != state.requested {
+                    state.pending_rebuild = Some(latest);
+                    drop(state);
+                    drop(presenting);
+                    continue;
+                }
                 state.pending_rebuild = None;
-                let dirty = uses_layer_compositor(state.present_mode) && state.composite_dirty;
+                let dirty = uses_layer_compositor(state.present_mode)
+                    && (state.composite_dirty || state.direct.is_some());
                 drop(state);
                 drop(presenting);
                 if dirty {
                     ensure_layer_compositor_worker(window, &entry);
                     wake_compositor_worker(&entry);
                 }
+                entry.gpu.presenter.notify_progress();
                 appkit::backing::present_again(window as sdl3::Window);
             }
             Err(reason) if recoverable_composite_rebuild_failure(&reason) => {
                 drop(state);
                 drop(presenting);
-                std::thread::sleep(Duration::from_millis(80));
+                // Park rather than sleep so an incoming window-state or resize
+                // notification unparks the worker immediately.
+                std::thread::park_timeout(Duration::from_millis(16));
             }
             Err(reason) => {
                 gpu::trace(format!("deferred WSI resize failed: {reason}"));
@@ -4251,7 +4313,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 if recoverable_composite_rebuild_failure(&error) {
                     prepare_failures = 0;
                     drop(_presenting);
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::park_timeout(Duration::from_millis(16));
                     continue;
                 }
                 prepare_failures += 1;
@@ -4333,9 +4395,11 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 }
                 if state.handle != old_swapchain {
                     // Recovery lost the accumulator. Request a new store
-                    // upload outside the WSI and AppKit store mutexes.
+                    // upload outside the WSI and AppKit store mutexes and wake
+                    // any deferred presentation batch immediately.
                     drop(state);
                     drop(_presenting);
+                    entry.gpu.presenter.notify_progress();
                     appkit::backing::present_again(window as sdl3::Window);
                     continue;
                 }
@@ -4362,7 +4426,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                     prepare_failures = 0;
                     drop(state);
                     drop(_presenting);
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::park_timeout(Duration::from_millis(16));
                     continue;
                 }
                 prepare_failures += 1;
@@ -4666,10 +4730,12 @@ impl Swapchain {
     /// Present the whole layer accumulator once instead of placing one
     /// WSI entry in the display queue for each Metal layer update.
     fn prepare_composite(&mut self, window: sdl3::Window) -> Result<PreparedComposite, String> {
+        let target = self.live_extent();
         if self.retired
+            || self.requested != target
             || self.present_mode_generation != crate::rtx::config().present_mode_generation()
         {
-            self.rebuild(self.requested)?;
+            self.rebuild(target)?;
         }
         let direct = self.direct.is_some();
         let (frame, source) = if let Some(single) = self.direct.as_ref() {
@@ -5517,6 +5583,20 @@ impl Swapchain {
         self.rebuild(self.requested)
     }
 
+    /// Current non-zero pixel extent reported by SDL's presentation snapshot,
+    /// falling back to the last requested extent for synthetic/headless windows.
+    fn live_extent(&self) -> vk::Extent2D {
+        sdl3::video::presentation_window(self.window as sdl3::Window)
+            .and_then(|snapshot| {
+                let (w, h) = snapshot.pixel_size;
+                (w > 0 && h > 0).then_some(vk::Extent2D {
+                    width: w as u32,
+                    height: h as u32,
+                })
+            })
+            .unwrap_or(self.requested)
+    }
+
     fn rebuild(&mut self, extent: vk::Extent2D) -> Result<(), String> {
         self.idle();
         self.build(extent)
@@ -5525,13 +5605,14 @@ impl Swapchain {
     /// Block until nothing this swapchain gave the queue is still running.
     ///
     /// Presentation fences cover the presentation engine's access to the
-    /// image and wait semaphore. On an older device, only making the queue
-    /// idle supplies that guarantee.
+    /// image and wait semaphore. On Wayland/NVIDIA, a fullscreen exit can
+    /// leave the last scanout image's maintenance1 fence unsignaled until
+    /// another present or surface reconfigure arrives, so bound the present-
+    /// fence wait and fall back to queue idle instead of hanging indefinitely.
     fn idle(&mut self) {
-        // At least one present omitted its maintenance1 fence because an old
-        // fence was still pending. Even if that *old* fence signals later, it
-        // cannot cover subsequent fence-less presentations. Queue idle is
-        // necessary to retire their WSI use of images and semaphores safely.
+        const SUBMITTED_FENCE_IDLE_TIMEOUT_NS: u64 = 250_000_000;
+        const PRESENT_FENCE_IDLE_TIMEOUT_NS: u64 = 100_000_000;
+
         if !self.gpu.has_present_fences() || self.stalled_present_fence {
             self.gpu.wait_queue_idle();
             self.stalled_present_fence = false;
@@ -5546,21 +5627,46 @@ impl Swapchain {
             }
             return;
         }
-        let submitted = self
+        let submitted: Vec<vk::Fence> = self
             .frames
             .iter()
             .filter(|frame| frame.submitted)
-            .map(|frame| frame.done);
-        let presented = self
+            .map(|frame| frame.done)
+            .collect();
+        let presented: Vec<vk::Fence> = self
             .presented
             .iter()
             .filter(|present| present.pending)
-            .map(|present| present.fence);
-        let fences = submitted.chain(presented).collect::<Vec<_>>();
-        if !fences.is_empty() {
+            .map(|present| present.fence)
+            .collect();
+        let mut need_queue_idle = false;
+        if !submitted.is_empty() {
             // SAFETY: each fence belongs to this device and is associated
             // with an operation which was successfully queued.
-            let _ = unsafe { self.gpu.device.wait_for_fences(&fences, true, u64::MAX) };
+            let wait = unsafe {
+                self.gpu
+                    .device
+                    .wait_for_fences(&submitted, true, SUBMITTED_FENCE_IDLE_TIMEOUT_NS)
+            };
+            if wait.is_err() {
+                need_queue_idle = true;
+            }
+        }
+        if !need_queue_idle && !presented.is_empty() {
+            // SAFETY: as above; bounded so an unsignaled Wayland maintenance1
+            // present fence on rapid fullscreen toggle never deadlocks rebuild.
+            let wait = unsafe {
+                self.gpu
+                    .device
+                    .wait_for_fences(&presented, true, PRESENT_FENCE_IDLE_TIMEOUT_NS)
+            };
+            if wait.is_err() {
+                need_queue_idle = true;
+            }
+        }
+        if need_queue_idle {
+            self.gpu.wait_queue_idle();
+            self.stalled_present_fence = false;
         }
         for frame in &mut self.frames {
             frame.submitted = false;
@@ -5805,11 +5911,11 @@ impl Swapchain {
             Ok(acquired) => acquired,
             Err(error) => return Ok(Some(error)),
         };
-        let Some((index, _suboptimal)) = acquired else {
+        let Some((index, acquire_suboptimal)) = acquired else {
             // The swapchain was rebuilt underneath the acquisition. The frame
             // the guest drew is gone, which is what a resize costs; the next
             // one lands in the new swapchain.
-            self.rebuild(self.requested)?;
+            self.rebuild(self.live_extent())?;
             return Ok(None);
         };
         let PreparedPresent {
@@ -6156,7 +6262,7 @@ impl Swapchain {
             self.presented[index as usize].pending = true;
         }
         match result {
-            Ok(suboptimal) => {
+            Ok(present_suboptimal) => {
                 if let Some((src_ext, dst_ext)) = telemetry_extents {
                     crate::rtx::telemetry().record_present(
                         src_ext,
@@ -6165,15 +6271,16 @@ impl Swapchain {
                         self.present_mode,
                     );
                 }
-                if suboptimal {
-                    // The image still reached the window; the next frame is
-                    // the one that gets a swapchain matching it.
-                    self.rebuild(self.requested)?;
+                if present_suboptimal || acquire_suboptimal {
+                    // The image still reached the window; rebuild immediately
+                    // at the live window extent so suboptimal acquire/present
+                    // states never linger across rapid fullscreen toggles.
+                    self.rebuild(self.live_extent())?;
                 }
                 Ok(None)
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.rebuild(self.requested)?;
+                self.rebuild(self.live_extent())?;
                 Ok(None)
             }
             Err(error) => {

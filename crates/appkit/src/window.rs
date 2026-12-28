@@ -54,6 +54,12 @@ pub struct Window {
     /// Suppress reentrant toggles from fullscreen lifecycle callbacks: when
     /// the pending transition began, from [`transition_stamp`], or zero.
     fullscreen_transition: usize,
+    /// Coalesced target fullscreen state requested while a transition is in
+    /// flight: 0 = none, 1 = windowed, 2 = fullscreen.
+    fullscreen_desired: usize,
+    /// Nonzero while a synchronous will-enter/will-exit notification runs, so
+    /// reentrant toggles from lifecycle observers are still ignored.
+    fullscreen_in_will_callback: usize,
     /// Expected SDL host geometry after a fullscreen transition. Some window
     /// managers queue its move/resize events after the state notification.
     fullscreen_announced_frame: NSRect,
@@ -605,6 +611,33 @@ pub fn add_destroy_hook(hook: fn(sdl3::Window)) {
         .any(|existing| std::ptr::fn_addr_eq(*existing, hook))
     {
         hooks.push(hook);
+    }
+}
+
+static GEOMETRY_HOOKS: std::sync::Mutex<Vec<fn(sdl3::Window)>> = std::sync::Mutex::new(Vec::new());
+
+/// Run `hook` whenever a window's fullscreen/maximized state, size, or backing
+/// scale changes so presentation workers can rebuild immediately.
+pub fn add_geometry_hook(hook: fn(sdl3::Window)) {
+    let mut hooks = GEOMETRY_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    if !hooks
+        .iter()
+        .any(|existing| std::ptr::fn_addr_eq(*existing, hook))
+    {
+        hooks.push(hook);
+    }
+}
+
+pub(crate) fn notify_geometry_changed(sdl: sdl3::Window) {
+    if sdl.is_null() {
+        return;
+    }
+    let hooks = GEOMETRY_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for hook in hooks {
+        hook(sdl);
     }
 }
 
@@ -4262,6 +4295,51 @@ fn report_fullscreen_failure(receiver: Id, entering: bool) {
 /// unanswered after this was refused or deferred, not in progress.
 const FULLSCREEN_TRANSITION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+const FULLSCREEN_DESIRED_NONE: usize = 0;
+const FULLSCREEN_DESIRED_WINDOWED: usize = 1;
+const FULLSCREEN_DESIRED_FULLSCREEN: usize = 2;
+
+fn decode_fullscreen_desired(raw: usize) -> Option<bool> {
+    match raw {
+        FULLSCREEN_DESIRED_WINDOWED => Some(false),
+        FULLSCREEN_DESIRED_FULLSCREEN => Some(true),
+        _ => None,
+    }
+}
+
+fn encode_fullscreen_desired(desired: Option<bool>) -> usize {
+    match desired {
+        None => FULLSCREEN_DESIRED_NONE,
+        Some(false) => FULLSCREEN_DESIRED_WINDOWED,
+        Some(true) => FULLSCREEN_DESIRED_FULLSCREEN,
+    }
+}
+
+/// Coalesce a `-toggleFullScreen:` that arrives while another transition is
+/// already in flight. Reentrant toggles inside synchronous will-callbacks are
+/// suppressed; interactive rapid toggles flip the desired end state and cancel
+/// out when they return to the in-flight transition's target.
+fn coalesce_fullscreen_toggle(
+    in_flight_target: bool,
+    pending_desired: Option<bool>,
+    in_will_callback: bool,
+) -> Option<bool> {
+    if in_will_callback {
+        return pending_desired;
+    }
+    let next = !pending_desired.unwrap_or(in_flight_target);
+    (next != in_flight_target).then_some(next)
+}
+
+/// Decide whether a settled fullscreen state needs an immediate follow-up
+/// transition to match the latest coalesced request.
+fn settle_fullscreen_state(
+    settled_fullscreen: bool,
+    pending_desired: Option<bool>,
+) -> Option<bool> {
+    pending_desired.filter(|&wanted| wanted != settled_fullscreen)
+}
+
 /// Milliseconds since the first transition, plus one: the nonzero value of
 /// `fullscreen_transition` is when it began.
 fn transition_stamp() -> usize {
@@ -4287,6 +4365,7 @@ fn in_fullscreen_transition(receiver: Id) -> bool {
     }
     let entering = window.fullscreen != 0;
     window.fullscreen_transition = 0;
+    window.fullscreen_desired = FULLSCREEN_DESIRED_NONE;
     window.fullscreen = window.reported_fullscreen;
     if entering {
         window.fullscreen_restore = NSRect::default();
@@ -4295,19 +4374,20 @@ fn in_fullscreen_transition(receiver: Id) -> bool {
     false
 }
 
-/// `-toggleFullScreen:` requests an SDL transition. Keep the window alive
-/// across its synchronous AppKit will-notification and handle host rejection.
-unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
-    if window_of(receiver).sdl.is_null() || in_fullscreen_transition(receiver) {
+/// Start one fullscreen enter/exit transition toward `wanted`, retaining the
+/// window across synchronous delegate callbacks.
+unsafe fn begin_fullscreen_transition(receiver: Id, wanted: bool) {
+    let window = window_of(receiver);
+    if window.sdl.is_null() {
         return;
     }
-    let window = window_of(receiver);
-    let wanted = window.fullscreen == 0;
     let was_shown = window.shown != 0;
     if wanted {
         window.fullscreen_restore = unsafe { frame(receiver, objc::sel::get("frame")) };
     }
+    window.fullscreen_desired = FULLSCREEN_DESIRED_NONE;
     window.fullscreen_transition = transition_stamp();
+    window.fullscreen_in_will_callback = 1;
     // Lifecycle observers may release the window or replace its SDL surface.
     // Retain AppKit ownership across callbacks and reacquire the live host handle.
     objc::arc::retain(receiver);
@@ -4319,6 +4399,7 @@ unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
             WILL_EXIT_FULL_SCREEN
         },
     );
+    window_of(receiver).fullscreen_in_will_callback = 0;
     let live = window_of(receiver).sdl;
     let cancelled = live.is_null() || (was_shown && window_of(receiver).shown == 0);
     if !cancelled && request_host_fullscreen(live, wanted) {
@@ -4327,15 +4408,57 @@ unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
         // when the window is shown, and a toggle before then is a new request.
         if sdl3::video::window_flags(live) & sdl3::video::flags::HIDDEN != 0 {
             window_of(receiver).fullscreen_transition = 0;
+            window_of(receiver).fullscreen_desired = FULLSCREEN_DESIRED_NONE;
         }
     } else {
         window_of(receiver).fullscreen_transition = 0;
+        window_of(receiver).fullscreen_desired = FULLSCREEN_DESIRED_NONE;
         if wanted {
             window_of(receiver).fullscreen_restore = NSRect::default();
         }
         report_fullscreen_failure(receiver, wanted);
     }
     objc::arc::release(receiver);
+}
+
+/// `-toggleFullScreen:` requests an SDL transition. Rapid toggles arriving
+/// while a transition is in flight coalesce into the latest desired state and
+/// settle as soon as the host finishes the current transition.
+unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
+    if window_of(receiver).sdl.is_null() {
+        return;
+    }
+    if in_fullscreen_transition(receiver) {
+        let window = window_of(receiver);
+        let next = coalesce_fullscreen_toggle(
+            window.fullscreen != 0,
+            decode_fullscreen_desired(window.fullscreen_desired),
+            window.fullscreen_in_will_callback != 0,
+        );
+        window.fullscreen_desired = encode_fullscreen_desired(next);
+        return;
+    }
+    let wanted = window_of(receiver).fullscreen == 0;
+    // SAFETY: `receiver` is a live window of this crate's.
+    unsafe { begin_fullscreen_transition(receiver, wanted) };
+}
+
+/// Launch a coalesced follow-up fullscreen transition once the previous
+/// transition's `DID_ENTER`/`DID_EXIT` notification has been delivered.
+pub(crate) fn dispatch_pending_fullscreen(receiver: Id) {
+    if receiver.is_null() {
+        return;
+    }
+    let window = window_of(receiver);
+    if window.sdl.is_null() || window.fullscreen_transition != 0 {
+        return;
+    }
+    let desired = decode_fullscreen_desired(window.fullscreen_desired);
+    window.fullscreen_desired = FULLSCREEN_DESIRED_NONE;
+    if let Some(wanted) = settle_fullscreen_state(window.fullscreen != 0, desired) {
+        // SAFETY: `receiver` is a live window held by the caller.
+        unsafe { begin_fullscreen_transition(receiver, wanted) };
+    }
 }
 
 /// The `NSWindowCollectionBehavior` bits that decide full screen.
@@ -4482,6 +4605,11 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
     if entered {
         window.fullscreen_frame = NSRect::default();
         window.fullscreen_transition = 0;
+        let follow_up = settle_fullscreen_state(
+            fullscreen,
+            decode_fullscreen_desired(window.fullscreen_desired),
+        );
+        window.fullscreen_desired = encode_fullscreen_desired(follow_up);
     }
     if entered || maximized_changed || changed {
         window.close_button = None;
@@ -4531,6 +4659,7 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
     }
     if entered || maximized_changed || changed {
         crate::decor::refresh_now();
+        notify_geometry_changed(window_of(receiver).sdl);
     }
     autosave_frame(receiver);
     match (changed, minimized, entered, fullscreen) {
@@ -7240,5 +7369,38 @@ mod tests {
         window_of(window).close_button = Some((NSPoint { x: 12.0, y: 900.0 }, 900.0));
         invalidate_titlebar_layout(window);
         assert_eq!(window_of(window).close_button, None);
+    }
+
+    #[test]
+    fn rapid_fullscreen_toggles_coalesce_and_settle_to_latest_target() {
+        // Reentrant toggles inside synchronous will-callbacks are suppressed.
+        assert_eq!(coalesce_fullscreen_toggle(true, None, true), None);
+        assert_eq!(
+            coalesce_fullscreen_toggle(true, Some(false), true),
+            Some(false)
+        );
+
+        // Rapid interactive toggles while entering fullscreen flip back and
+        // forth, cancelling out whenever the desired state matches in-flight.
+        let after_first = coalesce_fullscreen_toggle(true, None, false);
+        assert_eq!(after_first, Some(false));
+        let after_second = coalesce_fullscreen_toggle(true, after_first, false);
+        assert_eq!(after_second, None);
+        let after_third = coalesce_fullscreen_toggle(true, after_second, false);
+        assert_eq!(after_third, Some(false));
+
+        // Settlement launches a follow-up transition only when the settled
+        // state disagrees with the latest coalesced request.
+        assert_eq!(settle_fullscreen_state(true, after_third), Some(false));
+        assert_eq!(settle_fullscreen_state(false, after_third), None);
+        assert_eq!(settle_fullscreen_state(true, None), None);
+
+        // Round-trip encoding of desired target state on Window.
+        for desired in [None, Some(false), Some(true)] {
+            assert_eq!(
+                decode_fullscreen_desired(encode_fullscreen_desired(desired)),
+                desired
+            );
+        }
     }
 }

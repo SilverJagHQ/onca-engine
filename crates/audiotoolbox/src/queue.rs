@@ -346,13 +346,22 @@ pub unsafe extern "C" fn AudioQueueStart(handle: *mut c_void, _start: *const c_v
     let Some(queue) = queue_for(handle) else {
         return PARAM_ERR;
     };
-    let mut q = lock(&queue);
-    q.running = true;
+    let stream = {
+        let mut q = lock(&queue);
+        q.running = true;
+        q.stream
+    };
+    if stream.is_null() {
+        lock(&queue).running = false;
+        return CANNOT_START;
+    }
+    // Call SDL outside `queue`'s mutex so a running `feed` callback cannot
+    // invert locks with SDL's audio device mutex.
     // SAFETY: the queue's own stream.
-    match unsafe { sdl3::audio::resume(q.stream) } {
+    match unsafe { sdl3::audio::resume(stream) } {
         true => SUCCESS,
         false => {
-            q.running = false;
+            lock(&queue).running = false;
             CANNOT_START
         }
     }
@@ -363,9 +372,15 @@ pub unsafe extern "C" fn AudioQueuePause(handle: *mut c_void) -> i32 {
     let Some(queue) = queue_for(handle) else {
         return PARAM_ERR;
     };
-    let mut q = lock(&queue);
-    q.running = false;
-    unsafe { sdl3::audio::pause(q.stream) };
+    let stream = {
+        let mut q = lock(&queue);
+        q.running = false;
+        q.stream
+    };
+    if !stream.is_null() {
+        // SAFETY: outside `queue`'s mutex for the reason `AudioQueueStart` gives.
+        unsafe { sdl3::audio::pause(stream) };
+    }
     SUCCESS
 }
 
@@ -377,12 +392,19 @@ pub unsafe extern "C" fn AudioQueueStop(handle: *mut c_void, _immediate: u8) -> 
     let Some(queue) = queue_for(handle) else {
         return PARAM_ERR;
     };
-    let mut q = lock(&queue);
-    q.running = false;
-    q.enqueued.clear();
-    unsafe {
-        sdl3::audio::pause(q.stream);
-        sdl3::audio::clear(q.stream);
+    let stream = {
+        let mut q = lock(&queue);
+        q.running = false;
+        q.enqueued.clear();
+        q.stream
+    };
+    if !stream.is_null() {
+        // SAFETY: outside `queue`'s mutex so a running `feed` callback cannot
+        // deadlock against SDL's device lock.
+        unsafe {
+            sdl3::audio::pause(stream);
+            sdl3::audio::clear(stream);
+        }
     }
     SUCCESS
 }

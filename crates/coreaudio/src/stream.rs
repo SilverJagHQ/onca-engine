@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
+#[cfg(test)]
 use crate::Unit;
 
 /// `kAudioFormatLinearPCM`.
@@ -119,17 +121,30 @@ pub fn sdl_spec(format: &Format) -> Option<sdl3::AudioSpec> {
     })
 }
 
+/// Maximum time an external stop/uninitialize/dispose waits synchronously for
+/// SDL's audio device lock to drain an in-flight callback. Well above normal
+/// callback periods (~10-200 ms) so clean teardown waits for callbacks to finish,
+/// while guaranteeing a guest callback contending on a caller-held lock (e.g.
+/// VC disconnect + Settings query) never hangs the process indefinitely.
+pub(crate) const STREAM_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Open a playback stream for `spec`, paused, without holding any unit lock.
+pub fn open_playback_stream(spec: sdl3::AudioSpec, handle: *mut c_void) -> Option<Arc<Stream>> {
+    // SAFETY: `crate::render::feed` has the callback's prototype, and `handle`
+    // is a key into a table that outlives the process rather than a borrow.
+    unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) }.map(Stream::new)
+}
+
 /// Open the device for `unit`, paused.
 ///
 /// `handle` is the unit's own, and is what SDL hands back to the callback - so
 /// one callback serves every unit and none of them has to outlive the table.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn open(unit: &mut Unit, spec: sdl3::AudioSpec, handle: *mut c_void) -> bool {
-    // SAFETY: `crate::render::feed` has the callback's prototype, and `handle`
-    // is a key into a table that outlives the process rather than a borrow.
-    let stream = unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) };
-    match stream {
+    match open_playback_stream(spec, handle) {
         Some(stream) => {
-            unit.stream = Some(Stream::new(stream));
+            unit.stream = Some(stream);
             true
         }
         None => false,
@@ -141,7 +156,7 @@ thread_local! {
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks this thread as inside a unit's callback until dropped.
+/// Marks this thread as inside an audio callback until dropped.
 pub(crate) struct CallbackScope(());
 
 impl CallbackScope {
@@ -157,11 +172,33 @@ impl Drop for CallbackScope {
     }
 }
 
-/// A stream a unit opened, destroyed with its last user.
+/// Run a potentially blocking SDL stream teardown step (`pause` or `destroy`)
+/// with a bounded wait when called from outside an audio callback thread.
+pub(crate) fn run_bounded<F>(timeout: Duration, work: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    let (done_tx, done_rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("rosemary-audio-teardown".into())
+        .spawn(move || {
+            work();
+            let _ = done_tx.send(());
+        });
+    match spawned {
+        Ok(_) => done_rx.recv_timeout(timeout).is_ok(),
+        Err(_) => {
+            // Unable to spawn a helper thread: avoid losing cleanup.
+            false
+        }
+    }
+}
+
+/// A stream a unit or HAL IOProc opened, destroyed with its last user.
 ///
-/// None of its calls, nor dropping it, may be made with the unit's lock held:
-/// SDL waits for a callback in flight, which takes it.
-pub(crate) struct Stream(sdl3::AudioStream);
+/// None of its calls, nor dropping it, may be made with the unit's or proc's
+/// lock held: SDL waits for a callback in flight, which takes that lock.
+pub struct Stream(sdl3::AudioStream);
 
 // SAFETY: SDL's audio stream calls lock the stream or its device, and may be
 // made on any thread.
@@ -184,11 +221,25 @@ impl Stream {
         unsafe { sdl3::audio::resume(self.0) };
     }
 
-    /// Returns once no callback of the stream is running, unless it is called
-    /// from one.
-    pub(crate) fn pause(&self) {
-        // SAFETY: as in `resume`.
-        unsafe { sdl3::audio::pause(self.0) };
+    /// Pause the stream, waiting up to [`STREAM_TEARDOWN_TIMEOUT`] for any
+    /// callback in flight to finish without deadlocking against caller locks.
+    ///
+    /// Keeping an `Arc<Stream>` clone inside the helper thread guarantees the
+    /// SDL handle stays alive until `SDL_PauseAudioStreamDevice` returns even
+    /// if the caller times out and releases its own reference.
+    pub(crate) fn pause_bounded(self: &Arc<Self>) -> bool {
+        if IN_CALLBACK.get() {
+            // Reentrant pause on SDL's callback thread takes SDL's recursive
+            // device mutex immediately without waiting on itself.
+            // SAFETY: a stream this crate opened, alive for as long as `self`.
+            unsafe { sdl3::audio::pause(self.0) };
+            return true;
+        }
+        let stream = Arc::clone(self);
+        run_bounded(STREAM_TEARDOWN_TIMEOUT, move || {
+            // SAFETY: `stream` keeps the SDL handle alive across this call.
+            unsafe { sdl3::audio::pause(stream.0) };
+        })
     }
 }
 
@@ -199,24 +250,28 @@ impl Drop for Stream {
     }
 }
 
-/// Destroy a stream once no callback is inside it.
+/// Destroy a stream once no callback is inside it, bounding the caller's wait
+/// so a deadlocked callback on another thread cannot hang audio teardown.
 ///
 /// # Safety
 ///
 /// Nothing else may use the stream, and no lock its callback takes may be held.
 unsafe fn destroy(stream: sdl3::AudioStream) {
-    if !IN_CALLBACK.get() {
-        // SAFETY: the caller's obligation.
-        unsafe { sdl3::audio::destroy(stream) };
+    let raw = stream as usize;
+    if IN_CALLBACK.get() {
+        // A guest disposing a unit or IOProc from its own audio callback: SDL
+        // would wait for this very thread, so hand destruction to a helper.
+        let _ = std::thread::Builder::new()
+            .name("rosemary-audio-teardown".into())
+            .spawn(move || {
+                // SAFETY: the caller's obligation.
+                unsafe { sdl3::audio::destroy(raw as sdl3::AudioStream) };
+            });
         return;
     }
-    // A guest disposing a unit from a render callback. SDL would free the
-    // stream it is still reading and wait for this very thread, so another one
-    // waits for the callback to return.
-    let stream = stream as usize;
-    std::thread::spawn(move || {
-        // SAFETY: as above.
-        unsafe { sdl3::audio::destroy(stream as sdl3::AudioStream) };
+    let _ = run_bounded(STREAM_TEARDOWN_TIMEOUT, move || {
+        // SAFETY: the caller's obligation.
+        unsafe { sdl3::audio::destroy(raw as sdl3::AudioStream) };
     });
 }
 
@@ -288,5 +343,19 @@ mod tests {
         ] {
             assert_eq!(sdl_spec(&bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn run_bounded_completes_fast_work_and_bounds_stalled_teardown() {
+        assert!(run_bounded(Duration::from_millis(200), || {}));
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let finished = run_bounded(Duration::from_millis(40), move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        assert!(!finished, "stalled teardown must time out cleanly");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let _ = release_tx.send(());
     }
 }

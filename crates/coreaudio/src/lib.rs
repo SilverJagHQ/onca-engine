@@ -9,7 +9,7 @@ mod capture;
 mod converter;
 mod foreign;
 mod format;
-mod hal;
+pub mod hal;
 pub mod mixer;
 mod render;
 mod status;
@@ -358,12 +358,26 @@ pub unsafe extern "C" fn AudioComponentInstanceDispose(handle: *mut c_void) -> i
     SUCCESS
 }
 
-/// SDL waits for callbacks that take the unit lock. Pause outside it, keeping
-/// detached streams visible to concurrent callers until the callbacks return.
+/// SDL waits for callbacks that take the unit lock. Pause outside it with a
+/// bounded wait, keeping detached streams visible to concurrent callers until
+/// the callbacks return.
 fn pause_streams(unit: &Mutex<Unit>, close: bool) {
     let (streams, draining) = {
         let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+        let was_running = unit.running;
         unit.running = false;
+        if was_running {
+            if unit.stream.is_some()
+                && let Some(dev) = hal::existing_device(hal::OUTPUT_DEVICE)
+            {
+                dev.note_stream_stopped();
+            }
+            if unit.capture.is_some()
+                && let Some(dev) = hal::existing_device(hal::INPUT_DEVICE)
+            {
+                dev.note_stream_stopped();
+            }
+        }
         let draining: Vec<_> = unit.draining.iter().filter_map(Weak::upgrade).collect();
         let streams = if close {
             let streams = [unit.stream.take(), unit.capture.take()];
@@ -377,7 +391,7 @@ fn pause_streams(unit: &Mutex<Unit>, close: bool) {
         (streams, draining)
     };
     for stream in streams.into_iter().flatten().chain(draining) {
-        stream.pause();
+        stream.pause_bounded();
     }
 }
 
@@ -387,43 +401,80 @@ fn pause_streams(unit: &Mutex<Unit>, close: bool) {
 /// Apple's fails for a format the hardware cannot take - and a guest that has
 /// already started is past the point where it checks.
 pub unsafe extern "C" fn AudioUnitInitialize(handle: *mut c_void) -> i32 {
-    let Some(unit) = unit_for(handle) else {
+    let Some(unit_arc) = unit_for(handle) else {
         return foreign::status(c"AudioUnitInitialize", handle).unwrap_or(INVALID_COMPONENT);
     };
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    // A mixer plays through nothing: the unit it feeds is what opens a device,
-    // and this one is ready as soon as it exists.
-    if unit.kind != Kind::Output {
-        return SUCCESS;
-    }
-    if unit.stream.is_some() || unit.capture.is_some() {
-        return SUCCESS;
-    }
-    if !unit.playback {
-        return match unit.recording {
-            true => capture::open(&mut unit, handle),
-            false => SUCCESS,
+    let (playback, recording, format, capture_format) = {
+        let unit = unit_arc.lock().unwrap_or_else(|e| e.into_inner());
+        // A mixer plays through nothing: the unit it feeds is what opens a device,
+        // and this one is ready as soon as it exists.
+        if unit.kind != Kind::Output {
+            return SUCCESS;
+        }
+        if unit.stream.is_some() || unit.capture.is_some() {
+            return SUCCESS;
+        }
+        (
+            unit.playback,
+            unit.recording,
+            unit.format,
+            capture::format(&unit),
+        )
+    };
+    // Open SDL playback/recording streams outside `unit_arc`'s mutex so a
+    // sibling callback holding SDL's device lock cannot invert locks against
+    // this initializer.
+    let playback_stream = if playback {
+        let Some(spec) = sdl_spec(&format) else {
+            trace::say(format_args!("initialize {format:?}"), FORMAT_NOT_SUPPORTED);
+            return FORMAT_NOT_SUPPORTED;
         };
-    }
-    let Some(spec) = sdl_spec(&unit.format) else {
+        let opened = stream::open_playback_stream(spec, handle);
+        let status = match opened {
+            Some(_) => SUCCESS,
+            None => CANNOT_DO_IN_CURRENT_CONTEXT,
+        };
         trace::say(
-            format_args!("initialize {:?}", unit.format),
-            FORMAT_NOT_SUPPORTED,
+            format_args!("initialize {} Hz, {} channels", spec.freq, spec.channels),
+            status,
         );
-        return FORMAT_NOT_SUPPORTED;
+        match opened {
+            Some(stream) => Some(stream),
+            None => return CANNOT_DO_IN_CURRENT_CONTEXT,
+        }
+    } else {
+        None
     };
-    let mut status = match stream::open(&mut unit, spec, handle) {
-        true => SUCCESS,
-        false => CANNOT_DO_IN_CURRENT_CONTEXT,
+    let capture_stream = if recording {
+        match capture::open_stream(capture_format, handle) {
+            Ok(stream) => Some(stream),
+            Err(status) => {
+                // Drop any playback stream we just opened outside the lock.
+                drop(playback_stream);
+                return status;
+            }
+        }
+    } else {
+        None
     };
-    trace::say(
-        format_args!("initialize {} Hz, {} channels", spec.freq, spec.channels),
-        status,
-    );
-    if status == SUCCESS && unit.recording {
-        status = capture::open(&mut unit, handle);
-    }
-    status
+    // Re-check that the unit is still registered and uninitialized before
+    // installing the new streams; if disposed concurrently, drop outside lock.
+    let still_live = unit_for(handle).is_some();
+    let rejected = {
+        let mut unit = unit_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_live || unit.stream.is_some() || unit.capture.is_some() {
+            Some((playback_stream, capture_stream))
+        } else {
+            unit.stream = playback_stream;
+            if let Some(capture) = capture_stream {
+                unit.capture = Some(capture);
+                unit.recorded = 0;
+            }
+            None
+        }
+    };
+    drop(rejected);
+    SUCCESS
 }
 
 /// `OSStatus AudioUnitUninitialize(AudioUnit)`
@@ -451,7 +502,19 @@ pub unsafe extern "C" fn AudioOutputUnitStart(handle: *mut c_void) -> i32 {
     if unit.stream.is_none() && unit.capture.is_none() {
         return UNINITIALIZED;
     }
-    unit.running = true;
+    if !unit.running {
+        unit.running = true;
+        if unit.stream.is_some()
+            && let Some(dev) = hal::existing_device(hal::OUTPUT_DEVICE)
+        {
+            dev.note_stream_started();
+        }
+        if unit.capture.is_some()
+            && let Some(dev) = hal::existing_device(hal::INPUT_DEVICE)
+        {
+            dev.note_stream_started();
+        }
+    }
     let streams = [unit.stream.clone(), unit.capture.clone()];
     // Outside the lock, for the reason `pause_streams` gives.
     drop(unit);
@@ -520,38 +583,49 @@ pub unsafe extern "C" fn AudioUnitRender(
     if list.is_null() {
         return PARAM_ERROR;
     }
-    let Some(unit) = unit_for(handle) else {
+    let Some(unit_arc) = unit_for(handle) else {
         return foreign::status(c"AudioUnitRender", handle).unwrap_or(INVALID_COMPONENT);
     };
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    // A mixer or converter renders what feeds it, converted - often another
-    // unit a graph connected rather than a callback of its own.
-    if unit.kind != Kind::Output {
-        let format = unit.format;
-        // `render_into_list` takes the lock again, on this unit and on the
-        // units upstream of it.
-        drop(unit);
-        // SAFETY: the caller's obligation, as this function's.
-        return unsafe { render::render_into_list(handle as usize, format, frames as usize, list) };
-    }
-    if bus == capture::ELEMENT && unit.capture.is_some() {
-        // SAFETY: the caller's obligation, as this function's.
-        return unsafe { capture::render(&mut unit, frames, list) };
-    }
-    let Some(callback) = unit.callback else {
-        // A unit with no callback has nothing to render, and the buffers are
-        // left as they are: an `AudioUnitRender` that failed has not promised
-        // anything about them.
-        return UNINITIALIZED;
-    };
-    let now = match timestamp.is_null() {
-        true => render::TimeStamp::now(unit.rendered as f64),
-        false => unsafe { *timestamp },
+    let (callback, now) = {
+        let mut unit = unit_arc.lock().unwrap_or_else(|e| e.into_inner());
+        // A mixer or converter renders what feeds it, converted - often another
+        // unit a graph connected rather than a callback of its own.
+        if unit.kind != Kind::Output {
+            let format = unit.format;
+            // `render_into_list` takes the lock again, on this unit and on the
+            // units upstream of it.
+            drop(unit);
+            // SAFETY: the caller's obligation, as this function's.
+            return unsafe {
+                render::render_into_list(handle as usize, format, frames as usize, list)
+            };
+        }
+        if bus == capture::ELEMENT {
+            // If capture is already torn down with no buffered slice left, return
+            // cleanly instead of falling through to playback.
+            if unit.capture.is_none() && unit.captured.is_empty() {
+                return UNINITIALIZED;
+            }
+            // SAFETY: the caller's obligation, as this function's.
+            return unsafe { capture::render(&mut unit, frames, list) };
+        }
+        let Some(callback) = unit.callback else {
+            // A unit with no callback has nothing to render, and the buffers are
+            // left as they are: an `AudioUnitRender` that failed has not promised
+            // anything about them.
+            return UNINITIALIZED;
+        };
+        let now = match timestamp.is_null() {
+            true => render::TimeStamp::now(unit.rendered as f64),
+            false => unsafe { *timestamp },
+        };
+        (callback, now)
     };
     let mut action = 0u32;
     // SAFETY: `callback.proc` is a host-callable pointer this runtime was
     // handed for the guest's function, and every structure it is given outlives
-    // the call.
+    // the call. Invoked unlocked so the callback may safely query properties or
+    // stop the unit without self-deadlocking on `unit_arc`.
     let status = unsafe {
         (callback.proc)(
             callback.ref_con,
@@ -566,7 +640,7 @@ pub unsafe extern "C" fn AudioUnitRender(
         )
     };
     if status == SUCCESS {
-        unit.rendered += u64::from(frames);
+        unit_arc.lock().unwrap_or_else(|e| e.into_inner()).rendered += u64::from(frames);
     }
     status
 }

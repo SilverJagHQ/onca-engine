@@ -2028,6 +2028,7 @@ pub(crate) fn install() {
     appkit::event::add_modal_presentation_hook(flush_readbacks);
     appkit::window::add_destroy_hook(forget_window);
     appkit::window::add_destroy_hook(appkit::view::forget_metal_scene);
+    appkit::window::add_geometry_hook(crate::swapchain::notify_window_geometry_changed);
     object::register::<Drawable>(c"RosemaryCAMetalDrawable");
     let drawable = objc::class::lookup(c"RosemaryCAMetalDrawable").expect("just registered");
     methods!(drawable, {

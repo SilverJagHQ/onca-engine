@@ -314,3 +314,119 @@ fn a_callback_can_dispose_its_own_unit() {
         }
     });
 }
+
+/// Simulates leaving voice chat while the guest audio callback contends on a
+/// lock held by the stopping thread, followed immediately by Settings audio
+/// device property queries.
+#[test]
+fn vc_teardown_and_concurrent_settings_queries_do_not_deadlock() {
+    use coreaudio::hal::{
+        Address, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceStart,
+        AudioDeviceStop, AudioObjectGetPropertyData,
+    };
+    use std::sync::Mutex;
+
+    static GUEST_VC_LOCK: Mutex<()> = Mutex::new(());
+    static CALLBACK_ENTERED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn vc_io_proc(
+        device: u32,
+        _: *const c_void,
+        _: *const c_void,
+        _: *const c_void,
+        _: *mut c_void,
+        _: *const c_void,
+        _: *mut c_void,
+    ) -> i32 {
+        // Querying HAL properties from inside the IOProc must never invert
+        // locks with concurrent Settings queries or teardown.
+        let addr = Address {
+            selector: u32::from_be_bytes(*b"goin"),
+            scope: u32::from_be_bytes(*b"glob"),
+            element: 0,
+        };
+        let mut running = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        let _ = unsafe {
+            AudioObjectGetPropertyData(
+                device,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&raw mut running).cast(),
+            )
+        };
+        CALLBACK_ENTERED.store(true, Ordering::SeqCst);
+        // Contend on the guest's VC mutex, simulating a callback waiting on
+        // the same guest lock the main thread holds during VC disconnect.
+        let _guard = GUEST_VC_LOCK.lock().unwrap();
+        SUCCESS
+    }
+
+    on_silent_device(|| {
+        const OUTPUT_DEVICE: u32 = 2;
+        const SYSTEM_OBJECT: u32 = 1;
+        let mut id = std::ptr::null_mut();
+        // SAFETY: live out-parameter and host-callable IOProc.
+        unsafe {
+            assert_eq!(
+                AudioDeviceCreateIOProcID(
+                    OUTPUT_DEVICE,
+                    Some(std::mem::transmute::<*const (), _>(vc_io_proc as *const ())),
+                    std::ptr::null_mut(),
+                    &mut id,
+                ),
+                SUCCESS
+            );
+            assert_eq!(AudioDeviceStart(OUTPUT_DEVICE, id), SUCCESS);
+        }
+        wait_until(|| CALLBACK_ENTERED.load(Ordering::SeqCst));
+
+        // Hold the guest VC mutex across AudioDeviceStop (classic AB-BA
+        // deadlock if teardown waits indefinitely for SDL's device mutex).
+        let guest_guard = GUEST_VC_LOCK.lock().unwrap();
+
+        // Concurrently hammer Settings property queries while tearing down.
+        let settings = std::thread::spawn(|| {
+            let selectors = [
+                (SYSTEM_OBJECT, *b"dev#"),
+                (SYSTEM_OBJECT, *b"dOut"),
+                (OUTPUT_DEVICE, *b"goin"),
+                (OUTPUT_DEVICE, *b"nsrt"),
+                (OUTPUT_DEVICE, *b"fsiz"),
+            ];
+            for _ in 0..50 {
+                for (object, fourcc) in selectors {
+                    let addr = Address {
+                        selector: u32::from_be_bytes(fourcc),
+                        scope: u32::from_be_bytes(*b"glob"),
+                        element: 0,
+                    };
+                    let mut buf = [0u8; 32];
+                    let mut size = buf.len() as u32;
+                    let status = unsafe {
+                        AudioObjectGetPropertyData(
+                            object,
+                            &addr,
+                            0,
+                            std::ptr::null(),
+                            &mut size,
+                            buf.as_mut_ptr().cast(),
+                        )
+                    };
+                    assert_eq!(status, SUCCESS);
+                }
+            }
+        });
+
+        // SAFETY: live registered IOProc on OUTPUT_DEVICE.
+        assert_eq!(unsafe { AudioDeviceStop(OUTPUT_DEVICE, id) }, SUCCESS);
+        drop(guest_guard);
+        settings.join().expect("Settings queries completed");
+        assert_eq!(
+            unsafe { AudioDeviceDestroyIOProcID(OUTPUT_DEVICE, id) },
+            SUCCESS
+        );
+    });
+}

@@ -25,10 +25,13 @@ fn slice_frames() -> u32 {
     crate::hal::input_buffer_frames().clamp(1, crate::render::FRAMES_PER_PULL_MAX)
 }
 
-/// Open the recording device for `unit`, paused.
-pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
-    let Some(spec) = sdl_spec(&format(unit)) else {
-        return FORMAT_NOT_SUPPORTED;
+/// Open the recording device for `capture_format` outside any unit lock.
+pub(crate) fn open_stream(
+    capture_format: Format,
+    handle: *mut c_void,
+) -> Result<std::sync::Arc<Stream>, i32> {
+    let Some(spec) = sdl_spec(&capture_format) else {
+        return Err(FORMAT_NOT_SUPPORTED);
     };
     // Half a slice per device period, so a slice is passed on as soon as it is
     // whole. At SDL's default the PulseAudio backend delivers several slices in
@@ -39,11 +42,7 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
     let stream =
         unsafe { sdl3::audio::open_recording_sized(spec, device_frames, Some(record), handle) };
     let status = match stream {
-        Some(stream) => {
-            unit.capture = Some(Stream::new(stream));
-            unit.recorded = 0;
-            SUCCESS
-        }
+        Some(_) => SUCCESS,
         None => CANNOT_DO_IN_CURRENT_CONTEXT,
     };
     crate::trace::say(
@@ -53,7 +52,7 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
         ),
         status,
     );
-    status
+    stream.map(Stream::new).ok_or(CANNOT_DO_IN_CURRENT_CONTEXT)
 }
 
 /// SDL has recorded more: hand the guest every whole slice.
