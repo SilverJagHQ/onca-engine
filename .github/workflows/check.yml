@@ -38,6 +38,10 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl" \
             -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_UNIX_CONSOLE_BUILD=ON \
+            -DSDL_AUDIO=OFF \
+            -DSDL_X11=OFF \
+            -DSDL_WAYLAND=OFF \
             -DSDL_DEPS_SHARED=ON \
             -DSDL_STATIC=OFF \
             -DSDL_TEST_LIBRARY=OFF
