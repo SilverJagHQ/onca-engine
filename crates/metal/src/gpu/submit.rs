@@ -38,6 +38,7 @@ impl Batch {
 pub struct Commit {
     pub batches: Vec<Batch>,
     pub fence: vk::Fence,
+    pub present_id: u64,
     /// Called with the commit's place in queue order once the batches reach
     /// the queue, or with why they did not, and the fence which signals once
     /// they are done: `fence`, or a later commit's submitted with it. Called
@@ -119,9 +120,14 @@ impl Gpu {
             // One fence for all of them: it signals once the last is done,
             // and they retire in order, so it outlives every wait on it.
             let fence = last.fence;
+            let present_id = commits
+                .iter()
+                .rev()
+                .find_map(|commit| (commit.present_id > 0).then_some(commit.present_id))
+                .unwrap_or_else(|| self.reflex.current_present_id());
             let batches = commits.iter().flat_map(|commit| &commit.batches);
             let result = crate::stats::timed(crate::stats::Counter::SubmitMicros, || {
-                self.submit_locked(*queue, batches, fence)
+                self.submit_locked(*queue, batches, fence, present_id)
             });
             for commit in commits {
                 (commit.submitted)(self.submissions.next_serial(), result.clone(), fence);
@@ -153,11 +159,12 @@ impl Gpu {
 
     /// Submit batches in order, `fence` signalling once all are done.
     pub fn submit_batches(&self, batches: &[Batch], fence: vk::Fence) -> Result<(), String> {
+        let present_id = self.reflex.current_present_id();
         let submitted = {
             let waiting = crate::stats::timer();
             let queue = self.lock_queue();
             crate::stats::finish_timer(crate::stats::Counter::SubmitLockMicros, waiting);
-            self.submit_locked(*queue, batches.iter(), fence)
+            self.submit_locked(*queue, batches.iter(), fence, present_id)
         };
         // Outside the queue lock: this destroys buffers and images.
         self.retire_deferred();
@@ -170,16 +177,29 @@ impl Gpu {
         queue: vk::Queue,
         batches: impl Iterator<Item = &'a Batch> + Clone,
         fence: vk::Fence,
+        present_id: u64,
     ) -> Result<(), String> {
         if self.lost.load(Ordering::Acquire) {
             return Err("Vulkan logical device is lost".into());
         }
+        let reflex_id = self.reflex.submission_present_id(present_id);
         // Most commits encode no events; skip the grouping below, since this
         // runs with the queue held and presentation waits on it.
         if batches.clone().all(Batch::is_plain) {
             let buffers: Vec<_> = batches.map(|batch| batch.command_buffer).collect();
-            let submit = vk::SubmitInfo::default().command_buffers(&buffers);
-            return self.queue_submit_locked(queue, &[submit], fence);
+            let mut latency_id =
+                vk::LatencySubmissionPresentIdNV::default().present_id(reflex_id.unwrap_or(0));
+            let mut submit = vk::SubmitInfo::default().command_buffers(&buffers);
+            if let Some(id) = reflex_id {
+                submit = submit.push_next(&mut latency_id);
+                self.reflex
+                    .mark(vk::LatencyMarkerNV::RENDERSUBMIT_START, id);
+            }
+            let result = self.queue_submit_locked(queue, &[submit], fence);
+            if let Some(id) = reflex_id {
+                self.reflex.mark(vk::LatencyMarkerNV::RENDERSUBMIT_END, id);
+            }
+            return result;
         }
         // Batches nothing separates - no event signalled after the first or
         // waited for before the second - share one `VkSubmitInfo`, which the
@@ -237,25 +257,42 @@ impl Gpu {
                     .signal_semaphore_values(signal_values)
             })
             .collect();
+        let mut latency_ids: Vec<_> = (0..groups.len())
+            .map(|_| vk::LatencySubmissionPresentIdNV::default().present_id(reflex_id.unwrap_or(0)))
+            .collect();
         let submits: Vec<_> = timelines
             .iter_mut()
+            .zip(latency_ids.iter_mut())
             .zip(&groups)
             .enumerate()
-            .map(|(index, (timeline, (buffers, first, last)))| {
-                let submit = vk::SubmitInfo::default()
-                    .command_buffers(buffers)
-                    .wait_semaphores(&waits[index].0)
-                    .wait_dst_stage_mask(&stages[index])
-                    .signal_semaphores(&signals[index].0);
-                // Only an event's semaphores are timelines; a plain batch
-                // must not name the structure on a device without them.
-                match first.waits.is_empty() && last.signals.is_empty() {
-                    true => submit,
-                    false => submit.push_next(timeline),
-                }
-            })
+            .map(
+                |(index, ((timeline, latency_id), (buffers, first, last)))| {
+                    let mut submit = vk::SubmitInfo::default()
+                        .command_buffers(buffers)
+                        .wait_semaphores(&waits[index].0)
+                        .wait_dst_stage_mask(&stages[index])
+                        .signal_semaphores(&signals[index].0);
+                    // Only an event's semaphores are timelines; a plain batch
+                    // must not name the structure on a device without them.
+                    if !(first.waits.is_empty() && last.signals.is_empty()) {
+                        submit = submit.push_next(timeline);
+                    }
+                    if reflex_id.is_some() {
+                        submit = submit.push_next(latency_id);
+                    }
+                    submit
+                },
+            )
             .collect();
-        self.queue_submit_locked(queue, &submits, fence)?;
+        if let Some(id) = reflex_id {
+            self.reflex
+                .mark(vk::LatencyMarkerNV::RENDERSUBMIT_START, id);
+        }
+        let result = self.queue_submit_locked(queue, &submits, fence);
+        if let Some(id) = reflex_id {
+            self.reflex.mark(vk::LatencyMarkerNV::RENDERSUBMIT_END, id);
+        }
+        result?;
         // Queue serialization keeps this publication in actual submission order.
         for (_, (state, value)) in submitted_values {
             state.store(value, Ordering::Relaxed);
@@ -352,26 +389,50 @@ impl Gpu {
         wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
         signal: &[vk::Semaphore],
     ) -> Result<(), String> {
+        self.submit_synchronized_for_present(command_buffer, fence, wait, signal, 0)
+    }
+
+    pub fn submit_synchronized_for_present(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        fence: vk::Fence,
+        wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
+        signal: &[vk::Semaphore],
+        present_id: u64,
+    ) -> Result<(), String> {
         if self.lost.load(Ordering::Acquire) {
             return Err("Vulkan logical device is lost".into());
         }
+        let reflex_id = self.reflex.submission_present_id(present_id);
         let buffers = [command_buffer];
         let wait_semaphores = wait.iter().map(|(s, _)| *s).collect::<Vec<_>>();
         let wait_stages = wait.iter().map(|(_, stage)| *stage).collect::<Vec<_>>();
-        let submit = vk::SubmitInfo::default()
+        let mut latency_id =
+            vk::LatencySubmissionPresentIdNV::default().present_id(reflex_id.unwrap_or(0));
+        let mut submit = vk::SubmitInfo::default()
             .command_buffers(&buffers)
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .signal_semaphores(signal);
+        if reflex_id.is_some() {
+            submit = submit.push_next(&mut latency_id);
+        }
         let queue = self.lock_queue();
         self.flush_deferred(*queue);
         // SAFETY: the queue is held exclusively; the fence and semaphores
         // belong to this device.
         unsafe { self.device.reset_fences(&[fence]) }
             .map_err(|error| format!("vkResetFences failed with {error:?}"))?;
+        if let Some(id) = reflex_id {
+            self.reflex
+                .mark(vk::LatencyMarkerNV::RENDERSUBMIT_START, id);
+        }
         // SAFETY: as above; the command buffer has finished recording and
         // every borrowed slice lives across the call.
         let result = unsafe { self.device.queue_submit(*queue, &[submit], fence) };
+        if let Some(id) = reflex_id {
+            self.reflex.mark(vk::LatencyMarkerNV::RENDERSUBMIT_END, id);
+        }
         if matches!(result, Err(vk::Result::ERROR_DEVICE_LOST)) {
             crate::swapchain::record_device_loss(self);
         }
@@ -426,6 +487,7 @@ impl Gpu {
         image: u32,
         wait: vk::Semaphore,
         fence: Option<vk::Fence>,
+        present_id: u64,
     ) -> Result<bool, vk::Result> {
         if self.lost.load(Ordering::Acquire) {
             return Err(vk::Result::ERROR_DEVICE_LOST);
@@ -453,12 +515,16 @@ impl Gpu {
         let _wsi = self.wsi.lock().expect("Vulkan WSI");
         let queue = self.lock_queue();
         crate::stats::finish_timer(crate::stats::Counter::QueuePresentLockMicros, lock_timer);
+        self.reflex
+            .mark(vk::LatencyMarkerNV::PRESENT_START, present_id);
         // SAFETY: the queue is held exclusively, every borrowed slice lives
         // across the call, and the image was acquired from this swapchain.
         let result =
             crate::stats::timed(crate::stats::Counter::QueuePresentDriverMicros, || unsafe {
                 api.queue_present(*queue, &info)
             });
+        self.reflex
+            .mark(vk::LatencyMarkerNV::PRESENT_END, present_id);
         if matches!(result, Err(vk::Result::ERROR_DEVICE_LOST)) {
             crate::swapchain::record_device_loss(self);
         }

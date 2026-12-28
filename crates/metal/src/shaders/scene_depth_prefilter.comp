@@ -1,0 +1,146 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#ifdef DEPTH_MS
+layout(set = 0, binding = 0) uniform texture2DMS depth_tex;
+#else
+layout(set = 0, binding = 0) uniform texture2D depth_tex;
+#endif
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D dst_view_z;
+layout(set = 0, binding = 2, r32f) writeonly uniform image2D dst_view_z_half;
+layout(std430, set = 0, binding = 3) buffer SceneStats {
+    uint depth_bins;
+    uint geom_samples;
+    uint luma_sum_fixed;
+    uint luma_tiles;
+    float ema_luma;
+    float spike_factor;
+    uint initialized;
+    uint pad;
+} stats;
+
+layout(push_constant) uniform DepthPrefilterPush {
+    uvec2 size;
+    float near_plane;
+    float far_plane;
+    uint flags;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+const uint FLAG_REVERSE_Z = 1u;
+const float SKY_Z = 100000.0;
+const float SKY_THRESHOLD = 4000.0;
+
+shared float s_z[8][16];
+
+float linearize_depth(float raw_d) {
+    bool reverse_z = (pc.flags & FLAG_REVERSE_Z) != 0u;
+    if (reverse_z) {
+        if (raw_d <= 1e-5) {
+            return SKY_Z;
+        }
+        return clamp(pc.near_plane / max(raw_d, 1e-5), pc.near_plane, SKY_Z);
+    } else {
+        if (raw_d >= 0.99995) {
+            return SKY_Z;
+        }
+        float denom = max(pc.far_plane - raw_d * (pc.far_plane - pc.near_plane), 1e-5);
+        return clamp((pc.near_plane * pc.far_plane) / denom, pc.near_plane, SKY_Z);
+    }
+}
+
+uint depth_bucket_bit(float vz) {
+    float bucket = clamp(log2(max(vz, 0.25)) * 2.5 + 5.0, 0.0, 31.0);
+    return 1u << uint(bucket);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uvec2 local = gl_LocalInvocationID.xy;
+    ivec2 clamped = clamp(px, ivec2(0), ivec2(pc.size) - ivec2(1));
+
+    // Once per frame, roll the previous frame's sampled scene luminance into
+    // the temporal EMA and compute a smooth dark-to-bright glare spike factor,
+    // then reset the per-frame luminance accumulators for the combine pass.
+    if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u && local.x == 0u && local.y == 0u) {
+        uint tiles = stats.luma_tiles;
+        if (tiles > 0u) {
+            float prev_luma = float(stats.luma_sum_fixed) / (float(tiles) * 256.0);
+            if (stats.initialized == 0u) {
+                stats.ema_luma = max(prev_luma, 0.05);
+                stats.spike_factor = 0.0;
+                stats.initialized = 1u;
+            } else {
+                float ema = max(stats.ema_luma, 0.025);
+                float ratio = prev_luma / ema;
+                float target = smoothstep(1.35, 2.80, ratio) * smoothstep(0.22, 0.55, prev_luma);
+                float prev_spike = clamp(stats.spike_factor, 0.0, 1.0);
+                float rate = (target > prev_spike) ? 0.35 : 0.08;
+                stats.spike_factor = clamp(mix(prev_spike, target, rate), 0.0, 1.0);
+                stats.ema_luma = mix(ema, max(prev_luma, 0.02), 0.05);
+            }
+        } else if (stats.initialized != 0u) {
+            stats.spike_factor *= 0.90;
+        }
+        stats.luma_sum_fixed = 0u;
+        stats.luma_tiles = 0u;
+    }
+
+    float raw_d = texelFetch(depth_tex, clamped, 0).r;
+    float vz = linearize_depth(raw_d);
+    s_z[local.y][local.x] = vz;
+
+    if (px.x < int(pc.size.x) && px.y < int(pc.size.y)) {
+        imageStore(dst_view_z, px, vec4(vz, 0.0, 0.0, 0.0));
+    }
+
+    barrier();
+
+    // Leader thread summarizes 4 interior LDS samples into a 32-bit logarithmic
+    // depth-distribution mask so flat/UI-plane passes are rejected on GPU.
+    if (local.x == 0u && local.y == 0u) {
+        uint mask = 0u;
+        uint geom = 0u;
+        float probes[4] = float[4](s_z[1][2], s_z[1][13], s_z[6][2], s_z[6][13]);
+        for (int i = 0; i < 4; ++i) {
+            float z = probes[i];
+            if (z > 1e-3 && z < SKY_THRESHOLD) {
+                mask |= depth_bucket_bit(z);
+                geom += 1u;
+            }
+        }
+        if (geom > 0u) {
+            atomicOr(stats.depth_bins, mask);
+            atomicAdd(stats.geom_samples, geom);
+        }
+    }
+
+    // Even threads in each 2x2 quad emit a conservative foreground-biased
+    // half-resolution depth sample for wide-radius GTAO L2 cache efficiency.
+    if ((local.x & 1u) == 0u && (local.y & 1u) == 0u) {
+        ivec2 half_px = px >> 1;
+        ivec2 half_size = max((ivec2(pc.size) + ivec2(1)) >> 1, ivec2(1));
+        if (half_px.x < half_size.x && half_px.y < half_size.y) {
+            float z00 = s_z[local.y][local.x];
+            float z10 = s_z[local.y][local.x + 1u];
+            float z01 = s_z[local.y + 1u][local.x];
+            float z11 = s_z[local.y + 1u][local.x + 1u];
+
+            float min_z = min(min(z00, z10), min(z01, z11));
+            float inv_scale = -1.442695 / max(min_z * 0.15, 0.05);
+            float w00 = exp2(abs(z00 - min_z) * inv_scale);
+            float w10 = exp2(abs(z10 - min_z) * inv_scale);
+            float w01 = exp2(abs(z01 - min_z) * inv_scale);
+            float w11 = exp2(abs(z11 - min_z) * inv_scale);
+            float wsum = w00 + w10 + w01 + w11;
+            float half_z = wsum > 1e-4
+                ? ((z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11) / wsum)
+                : min_z;
+            imageStore(dst_view_z_half, half_px, vec4(half_z, 0.0, 0.0, 0.0));
+        }
+    }
+}

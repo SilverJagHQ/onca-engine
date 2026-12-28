@@ -21,6 +21,8 @@ mod pipeline;
 mod present;
 mod profile;
 mod resource;
+mod rtx;
+mod scene_post;
 pub mod stats;
 mod submission;
 mod swapchain;

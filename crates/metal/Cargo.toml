@@ -22,6 +22,9 @@ appkit.workspace = true
 sdl3.workspace = true
 starnix.workspace = true
 static_init.workspace = true
+tiny-skia.workspace = true
+owned_ttf_parser.workspace = true
+ab_glyph_rasterizer.workspace = true
 
 [dev-dependencies]
 sdl3 = { workspace = true, features = ["test-support"] }

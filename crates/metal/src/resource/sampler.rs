@@ -1,4 +1,7 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ash::vk::Handle;
 
 use super::*;
 
@@ -6,6 +9,9 @@ pub(crate) struct SamplerState {
     pub argument: crate::argument::Token,
     pub gpu: &'static Gpu,
     pub sampler: vk::Sampler,
+    active_sampler: AtomicU64,
+    rtx_generation: AtomicU64,
+    retired_samplers: Mutex<Vec<vk::Sampler>>,
     descriptor: SamplerDescriptor,
     /// This sampler with other LOD clamps, by the clamps' bits: what the
     /// `lodMinClamp:lodMaxClamp:` setters bound it with, each owned.
@@ -13,6 +19,39 @@ pub(crate) struct SamplerState {
 }
 
 impl SamplerState {
+    pub(crate) fn current_handle(&self) -> vk::Sampler {
+        let current_gen = crate::rtx::config().sampler_generation();
+        if self.rtx_generation.load(Ordering::Relaxed) == current_gen {
+            return vk::Sampler::from_raw(self.active_sampler.load(Ordering::Relaxed));
+        }
+        let color_mipmapped = self.descriptor.normalized_coordinates
+            && self.descriptor.mip_filter != 0
+            && self.descriptor.compare_function == 0;
+        if !color_mipmapped {
+            self.rtx_generation.store(current_gen, Ordering::Relaxed);
+            return vk::Sampler::from_raw(self.active_sampler.load(Ordering::Relaxed));
+        }
+        let mut retired = self
+            .retired_samplers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.rtx_generation.load(Ordering::Acquire) == current_gen {
+            return vk::Sampler::from_raw(self.active_sampler.load(Ordering::Acquire));
+        }
+        if let Some(fresh) = create(self.gpu, &self.descriptor) {
+            let old =
+                vk::Sampler::from_raw(self.active_sampler.swap(fresh.as_raw(), Ordering::AcqRel));
+            if old != vk::Sampler::null() {
+                retired.push(old);
+            }
+            self.rtx_generation.store(current_gen, Ordering::Release);
+            fresh
+        } else {
+            self.rtx_generation.store(current_gen, Ordering::Release);
+            vk::Sampler::from_raw(self.active_sampler.load(Ordering::Acquire))
+        }
+    }
+
     /// `receiver`, whose state this is, with its LOD range replaced. Nil when
     /// the device cannot make one.
     pub(crate) fn with_clamps(&self, receiver: Id, min: f32, max: f32) -> Id {
@@ -95,12 +134,16 @@ pub(crate) fn compare_op(metal: u64) -> vk::CompareOp {
 }
 
 pub(crate) fn new_sampler(gpu: &'static Gpu, descriptor: &SamplerDescriptor) -> Id {
+    let rtx_gen = crate::rtx::config().sampler_generation();
     match create(gpu, descriptor) {
         Some(sampler) => object::make(
             c"RosemaryMTLSamplerState",
             SamplerState {
                 gpu,
                 sampler,
+                active_sampler: AtomicU64::new(sampler.as_raw()),
+                rtx_generation: AtomicU64::new(rtx_gen),
+                retired_samplers: Mutex::default(),
                 argument: Default::default(),
                 descriptor: *descriptor,
                 clamped: Mutex::default(),
@@ -141,7 +184,41 @@ fn create(gpu: &Gpu, descriptor: &SamplerDescriptor) -> Option<vk::Sampler> {
         2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
         _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
     };
-    let anisotropy = descriptor.max_anisotropy.clamp(1, 16) as f32;
+    let device_max_af = gpu.limits.max_sampler_anisotropy.max(1.0);
+    let color_mipmapped = descriptor.normalized_coordinates
+        && descriptor.mip_filter != 0
+        && descriptor.compare_function == 0;
+    let (anisotropy_enable, max_anisotropy, mip_lod_bias, mipmap_mode) = if color_mipmapped {
+        // FIXME (ACCURACY): rtx-ultra forces higher anisotropy, trilinear mip
+        // blending on linear samplers, and negative LOD bias on mipmapped color
+        // samplers for crisp oblique textures while leaving shadows/UI/LUTs intact.
+        let cfg = crate::rtx::config();
+        let forced_af = cfg.anisotropy();
+        let af = if gpu.sampler_anisotropy && forced_af >= 2 {
+            (descriptor.max_anisotropy.max(u64::from(forced_af)) as f32).min(device_max_af)
+        } else {
+            (descriptor.max_anisotropy.clamp(1, 16) as f32).min(device_max_af)
+        };
+        let bias = cfg.effective_lod_bias(gpu.limits.max_sampler_lod_bias);
+        let mip = if forced_af >= 2
+            && descriptor.min_filter == 1
+            && descriptor.mag_filter == 1
+            && descriptor.mip_filter == 1
+        {
+            vk::SamplerMipmapMode::LINEAR
+        } else {
+            mip_mode(descriptor.mip_filter)
+        };
+        (gpu.sampler_anisotropy && af > 1.0, af, bias, mip)
+    } else {
+        let af = (descriptor.max_anisotropy.clamp(1, 16) as f32).min(device_max_af);
+        (
+            gpu.sampler_anisotropy && af > 1.0,
+            af,
+            0.0,
+            mip_mode(descriptor.mip_filter),
+        )
+    };
     let address = descriptor.address.map(address_mode);
     // Mirror-clamp is the one Metal wrap mode Vulkan makes conditional, and
     // no other mode is close enough to stand in for it: clamping instead
@@ -168,12 +245,13 @@ fn create(gpu: &Gpu, descriptor: &SamplerDescriptor) -> Option<vk::Sampler> {
     let info = vk::SamplerCreateInfo::default()
         .mag_filter(filter(descriptor.mag_filter))
         .min_filter(filter(descriptor.min_filter))
-        .mipmap_mode(mip_mode(descriptor.mip_filter))
+        .mipmap_mode(mipmap_mode)
         .address_mode_u(address[0])
         .address_mode_v(address[1])
         .address_mode_w(address[2])
-        .anisotropy_enable(anisotropy > 1.0)
-        .max_anisotropy(anisotropy)
+        .mip_lod_bias(mip_lod_bias)
+        .anisotropy_enable(anisotropy_enable)
+        .max_anisotropy(max_anisotropy)
         .compare_enable(descriptor.compare_function != 0)
         .compare_op(compare_op(descriptor.compare_function))
         .min_lod(min_lod)
@@ -250,12 +328,25 @@ pub(super) unsafe extern "C" fn sampler_state_dealloc(receiver: Id, _sel: Sel) {
         objc::arc::release(made as Id);
     }
     if !leaking() {
-        // SAFETY: the last reference is gone, so nothing can bind it again.
+        let active = vk::Sampler::from_raw(
+            state
+                .active_sampler
+                .swap(vk::Sampler::null().as_raw(), Ordering::AcqRel),
+        );
+        state.sampler = vk::Sampler::null();
+        let retired = std::mem::take(&mut state.retired_samplers)
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the last reference is gone, so nothing can bind them again.
         unsafe {
-            state.gpu.device.destroy_sampler(
-                std::mem::replace(&mut state.sampler, vk::Sampler::null()),
-                None,
-            )
+            if active != vk::Sampler::null() {
+                state.gpu.device.destroy_sampler(active, None);
+            }
+            for sampler in retired {
+                if sampler != vk::Sampler::null() && sampler != active {
+                    state.gpu.device.destroy_sampler(sampler, None);
+                }
+            }
         };
     }
     objc::arc::finalize(receiver);

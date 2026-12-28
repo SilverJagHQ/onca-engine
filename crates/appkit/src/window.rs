@@ -3633,10 +3633,12 @@ unsafe extern "C" fn user_space_scale_factor(receiver: Id, sel: Sel) -> f64 {
 
 unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
     let sdl = window_of(receiver).sdl;
-    match sdl.is_null() {
+    let base = match sdl.is_null() {
         true => 1.0,
         false => sdl3::video::window_pixel_density(sdl) as f64,
-    }
+    };
+    // FIXME (ACCURACY): rtx-ultra multiplies backing scale for supersampling.
+    base * crate::rtx_bridge::supersample_scale()
 }
 
 fn scale_rect(rect: NSRect, scale: CGFloat) -> NSRect {

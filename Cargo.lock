@@ -2394,6 +2394,7 @@ dependencies = [
 name = "metal"
 version = "0.6.1-quadra.4"
 dependencies = [
+ "ab_glyph_rasterizer",
  "appkit",
  "ash",
  "corefoundation",
@@ -2404,6 +2405,7 @@ dependencies = [
  "iosurface",
  "metal_translate",
  "objc",
+ "owned_ttf_parser",
  "posix",
  "prefix",
  "rspirv",
@@ -2411,6 +2413,7 @@ dependencies = [
  "sha2 0.11.3",
  "starnix",
  "static_init",
+ "tiny-skia",
 ]
 
 [[package]]

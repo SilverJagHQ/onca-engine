@@ -159,13 +159,17 @@ unsafe extern "C" fn refresh_interval(receiver: Id, _sel: Sel) -> f64 {
 
 /// The main screen's `-backingScaleFactor`, or one without a display.
 pub(crate) fn main_scale() -> f64 {
-    sdl3::video::displays().first().map_or(1.0, |display| {
+    let base = sdl3::video::displays().first().map_or(1.0, |display| {
         f64::from(sdl3::video::display_content_scale(*display))
-    })
+    });
+    // FIXME (ACCURACY): rtx-ultra multiplies backing scale for supersampling.
+    base * crate::rtx_bridge::supersample_scale()
 }
 
 unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
-    sdl3::video::display_content_scale(display_of(receiver)) as f64
+    let base = sdl3::video::display_content_scale(display_of(receiver)) as f64;
+    // FIXME (ACCURACY): rtx-ultra multiplies backing scale for supersampling.
+    base * crate::rtx_bridge::supersample_scale()
 }
 
 /// `-deviceDescription`: `NSScreenNumber` for a `CGDirectDisplayID`, and
@@ -181,7 +185,8 @@ unsafe extern "C" fn device_description(receiver: Id, _sel: Sel) -> Id {
     let display = display_of(receiver);
     // SAFETY: a screen of this crate's, which is what this method is sent to.
     let frame = unsafe { frame(receiver, objc::sel::get("frame")) };
-    let scale = sdl3::video::display_content_scale(display) as f64;
+    let scale = (sdl3::video::display_content_scale(display) as f64)
+        * crate::rtx_bridge::supersample_scale();
     // A scale of zero would make the resolution zero, which is the value this
     // whole entry exists to keep a caller from dividing by.
     let scale = match scale > 0.0 {

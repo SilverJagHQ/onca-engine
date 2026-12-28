@@ -54,13 +54,18 @@ impl Shape {
             };
         }
         let chrome = appkit::decor::pixels(window);
+        let radius = if cfg!(test) || crate::rtx::config().window_corners() {
+            chrome.as_ref().map_or(0.0, |chrome| chrome.radius.max(0.0))
+        } else {
+            0.0
+        };
         Self {
             width,
             height,
             top: chrome
                 .as_ref()
                 .map_or(0, |chrome| chrome.height.min(height)),
-            radius: chrome.as_ref().map_or(0.0, |chrome| chrome.radius.max(0.0)),
+            radius,
         }
     }
 
@@ -192,6 +197,12 @@ impl Corners {
         if let Some(output) = self.output.take() {
             self.gpu.destroy_image(output);
         }
+    }
+
+    pub(super) fn output_view(&self) -> vk::ImageView {
+        self.output
+            .as_ref()
+            .map_or(vk::ImageView::null(), |output| output.view)
     }
 
     /// Record the pass from `composite` into the output [`Self::prepare`]
@@ -339,7 +350,7 @@ pub(super) fn storage(width: u32, height: u32) -> ImageDescription {
         levels: 1,
         layers: 1,
         samples: 1,
-        usage: gpu::USAGE_SHADER_WRITE,
+        usage: gpu::USAGE_SHADER_WRITE | gpu::USAGE_SHADER_READ,
         cube: false,
         components: vk::ComponentMapping::default(),
     }

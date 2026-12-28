@@ -95,6 +95,7 @@ pub fn pump(app: Id) {
         sdl3::pointer::service();
     }
     service_presentation();
+    crate::rtx_bridge::pump_backing_changes();
     // General pump hooks may run guest code and are not modal-safe.
     let hooks = PUMP_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for hook in hooks {
@@ -394,6 +395,10 @@ pub(crate) fn deliver(event: sdl3::video::Event) {
 /// back, and the loop would never wait for input again.
 pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
     use sdl3::video::Event;
+    if crate::rtx_bridge::intercept_event(&event) {
+        key_withheld(&event);
+        return;
+    }
     if crate::dialog::deliver(&event) {
         key_withheld(&event);
         return;

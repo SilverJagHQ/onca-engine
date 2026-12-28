@@ -1,0 +1,260 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Visibility-Bitmask Ground-Truth Ambient Occlusion (VBAO / XeGTAO hybrid).
+// Uses a 16x8 workgroup with shared-memory depth tiling, smooth edge-aware
+// normal reconstruction, fast polynomial acos, and a 32-bit angular visibility
+// bitmask with finite thickness to ground tires, curbs, walls, and characters
+// cleanly without depth-edge shimmer or sky bleed.
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D view_z_tex;
+layout(set = 0, binding = 1) uniform texture2D view_z_half_tex;
+layout(set = 0, binding = 2) uniform sampler point_clamp;
+layout(set = 0, binding = 3, r8) writeonly uniform image2D dst_ao;
+
+layout(push_constant) uniform GtaoPush {
+    uvec2 size;
+    vec2 inv_size;
+    vec2 tan_half_fov;
+    float radius;
+    float intensity;
+    float split_x;
+    uint flags;
+    uint frame_index;
+    float pad0;
+} pc;
+
+const uint FLAG_SPLIT = 1u;
+const float PI = 3.14159265359;
+const float HALF_PI = 1.57079632679;
+const float INV_PI = 0.31830988618;
+const float SKY_THRESHOLD = 4000.0;
+
+shared float s_z[10][18];
+
+float fast_acos(float x) {
+    float ax = abs(x);
+    float res = -0.156583 * ax + HALF_PI;
+    res *= sqrt(max(1.0 - ax, 0.0));
+    return (x >= 0.0) ? res : (PI - res);
+}
+
+float sample_z_adaptive(vec2 uv, float step_px) {
+    if (step_px >= 9.0) {
+        return texture(sampler2D(view_z_half_tex, point_clamp), uv).r;
+    }
+    float z_full = texture(sampler2D(view_z_tex, point_clamp), uv).r;
+    if (step_px <= 5.5) {
+        return z_full;
+    }
+    float z_half = texture(sampler2D(view_z_half_tex, point_clamp), uv).r;
+    if (abs(z_full - z_half) > max(z_full * 0.08, 0.08)) {
+        return z_full;
+    }
+    return mix(z_full, z_half, (step_px - 5.5) / 3.5);
+}
+
+vec3 view_pos_from_uv(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * pc.tan_half_fov.x * z, -ndc.y * pc.tan_half_fov.y * z, z);
+}
+
+// Smooth edge-weighted view-space normal reconstruction from the LDS depth tile.
+// Blends both neighbors on continuous slopes to prevent single-frame edge flips
+// during camera motion while snapping cleanly to the flatter side at silhouettes.
+vec3 reconstruct_normal(uvec2 local, vec2 uv, vec3 p_c, float z_c) {
+    uint sx = local.x + 1u;
+    uint sy = local.y + 1u;
+    float z_l = s_z[sy][sx - 1u];
+    float z_r = s_z[sy][sx + 1u];
+    float z_u = s_z[sy - 1u][sx];
+    float z_d = s_z[sy + 1u][sx];
+
+    vec3 p_l = view_pos_from_uv(uv + vec2(-pc.inv_size.x, 0.0), z_l);
+    vec3 p_r = view_pos_from_uv(uv + vec2( pc.inv_size.x, 0.0), z_r);
+    vec3 p_u = view_pos_from_uv(uv + vec2(0.0, -pc.inv_size.y), z_u);
+    vec3 p_d = view_pos_from_uv(uv + vec2(0.0,  pc.inv_size.y), z_d);
+
+    float inv_eps = 1.0 / max(z_c * 0.012, 0.015);
+    float d_l = abs(z_c - z_l) * inv_eps;
+    float d_r = abs(z_r - z_c) * inv_eps;
+    float d_u = abs(z_c - z_u) * inv_eps;
+    float d_d = abs(z_d - z_c) * inv_eps;
+
+    float w_l = 1.0 / (1.0 + d_l * d_l * d_l * d_l);
+    float w_r = 1.0 / (1.0 + d_r * d_r * d_r * d_r);
+    float w_u = 1.0 / (1.0 + d_u * d_u * d_u * d_u);
+    float w_d = 1.0 / (1.0 + d_d * d_d * d_d * d_d);
+
+    vec3 dx = ((p_c - p_l) * w_l + (p_r - p_c) * w_r) / max(w_l + w_r, 1e-5);
+    vec3 dy = ((p_c - p_u) * w_u + (p_d - p_c) * w_d) / max(w_u + w_d, 1e-5);
+    vec3 n = cross(dx, dy);
+    float len2 = dot(n, n);
+    return len2 > 1e-12 ? (n * inversesqrt(len2)) : vec3(0.0, 0.0, -1.0);
+}
+
+// Static low-discrepancy spatial hash (zero temporal shimmer at high refresh rates).
+vec2 spatial_noise(ivec2 px) {
+    vec2 p = vec2(px);
+    float r1 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    float r2 = fract(0.7548776662 * p.x + 0.5698402909 * p.y);
+    return vec2(r1, r2);
+}
+
+uint update_sectors(uint mask, float a0, float a1) {
+    float lo = clamp(min(a0, a1), 0.0, 1.0);
+    float hi = clamp(max(a0, a1), 0.0, 1.0);
+    uint start_bit = uint(floor(lo * 32.0));
+    uint end_bit = uint(ceil(hi * 32.0));
+    if (end_bit <= start_bit || start_bit >= 32u) {
+        return mask;
+    }
+    uint count = min(end_bit - start_bit, 32u - start_bit);
+    uint bits = (count >= 32u) ? 0xFFFFFFFFu : (((1u << count) - 1u) << start_bit);
+    return mask | bits;
+}
+
+void main() {
+    ivec2 max_px = ivec2(pc.size) - ivec2(1);
+    ivec2 tile_origin = ivec2(gl_WorkGroupID.xy * uvec2(16u, 8u)) - ivec2(1);
+    uint tid = gl_LocalInvocationIndex;
+    for (uint i = tid; i < 180u; i += 128u) {
+        uint ty = i / 18u;
+        uint tx = i - ty * 18u;
+        ivec2 p = clamp(tile_origin + ivec2(int(tx), int(ty)), ivec2(0), max_px);
+        s_z[ty][tx] = texelFetch(view_z_tex, p, 0).r;
+    }
+    barrier();
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) {
+        return;
+    }
+
+    if ((pc.flags & FLAG_SPLIT) != 0u && float(px.x) < pc.split_x) {
+        imageStore(dst_ao, px, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    uvec2 local = gl_LocalInvocationID.xy;
+    float z_c = s_z[local.y + 1u][local.x + 1u];
+    if (z_c >= SKY_THRESHOLD || z_c <= 1e-4) {
+        imageStore(dst_ao, px, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * pc.inv_size;
+    vec3 p_c = view_pos_from_uv(uv, z_c);
+    vec3 view_v = normalize(-p_c);
+    vec3 normal = reconstruct_normal(local, uv, p_c, z_c);
+    if (dot(normal, view_v) < 0.0) {
+        normal = -normal;
+    }
+
+    float radius_world = clamp(pc.radius, 0.25, 6.0);
+    float px_radius = (radius_world / max(z_c * pc.tan_half_fov.y, 1e-3)) * (0.5 * float(pc.size.y));
+    px_radius = clamp(px_radius, 3.0, 96.0);
+    if (px_radius < 2.0) {
+        imageStore(dst_ao, px, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float thickness = clamp(radius_world * 0.34 + z_c * 0.014, 0.14, 2.8);
+    float max_dist = radius_world * 1.85;
+    float max_dist_sq = max_dist * max_dist;
+    vec2 noise = spatial_noise(px);
+
+    const int SLICES = 3;
+    const int STEPS = 6;
+    float vis_sum = 0.0;
+    float weight_sum = 0.0;
+
+    for (int s = 0; s < SLICES; ++s) {
+        float phi = (float(s) + noise.x) * (PI / float(SLICES));
+        vec2 omega = vec2(cos(phi), sin(phi));
+
+        vec3 slice_dir = vec3(omega.x, -omega.y, 0.0);
+        vec3 ortho_dir = slice_dir - dot(slice_dir, view_v) * view_v;
+        vec3 axis = normalize(cross(slice_dir, view_v));
+        vec3 proj_n = normal - axis * dot(normal, axis);
+        float proj_n_len = length(proj_n);
+        if (proj_n_len < 1e-4) {
+            continue;
+        }
+        vec3 proj_n_dir = proj_n / proj_n_len;
+        float cos_n = clamp(dot(proj_n_dir, view_v), -1.0, 1.0);
+        float sign_n = sign(dot(ortho_dir, proj_n_dir));
+        float n_angle = sign_n * fast_acos(cos_n);
+
+        uint bitmask = 0u;
+
+        for (int dir_i = 0; dir_i < 2; ++dir_i) {
+            float dir_sign = (dir_i == 0) ? 1.0 : -1.0;
+            vec2 step_uv_dir = omega * dir_sign * pc.inv_size;
+            float jitter = 0.18 + 0.72 * fract(noise.y + float(s) * 0.37 + float(dir_i) * 0.5);
+
+            for (int step_i = 0; step_i < STEPS; ++step_i) {
+                float t = (float(step_i) + jitter) * (1.0 / float(STEPS));
+                float step_px = max(1.25, t * t * px_radius);
+                vec2 sample_uv = uv + step_uv_dir * step_px;
+                if (any(lessThan(sample_uv, vec2(0.0))) || any(greaterThan(sample_uv, vec2(1.0)))) {
+                    break;
+                }
+
+                float z_s = sample_z_adaptive(sample_uv, step_px);
+                if (z_s >= SKY_THRESHOLD || z_s <= 1e-4) {
+                    continue;
+                }
+
+                vec3 p_s = view_pos_from_uv(sample_uv, z_s);
+                vec3 front_v = p_s - p_c;
+                float dist_sq = dot(front_v, front_v);
+                if (dist_sq < 1e-8 || dist_sq > max_dist_sq) {
+                    continue;
+                }
+                float inv_dist = inversesqrt(dist_sq);
+                float dist = dist_sq * inv_dist;
+
+                float dist_fade = 1.0 - smoothstep(radius_world * 0.75, max_dist, dist);
+                if (dist_fade <= 0.01) {
+                    continue;
+                }
+
+                vec3 back_v = front_v - view_v * thickness;
+                float front_cos = clamp(dot(front_v * inv_dist, view_v), -1.0, 1.0);
+                float back_cos = clamp(dot(normalize(back_v), view_v), -1.0, 1.0);
+
+                float h_front = dir_sign * fast_acos(front_cos);
+                float h_back = dir_sign * fast_acos(back_cos);
+
+                float rel_front = clamp((h_front - n_angle) * INV_PI + 0.5, 0.0, 1.0);
+                float rel_back = clamp((h_back - n_angle) * INV_PI + 0.5, 0.0, 1.0);
+
+                float mid = 0.5 * (rel_front + rel_back);
+                float half_span = 0.5 * abs(rel_front - rel_back) * dist_fade;
+                if (half_span > 0.022) {
+                    bitmask = update_sectors(bitmask, mid - half_span, mid + half_span);
+                }
+            }
+        }
+
+        float slice_vis = 1.0 - float(bitCount(bitmask)) * (1.0 / 32.0);
+        vis_sum += slice_vis * proj_n_len;
+        weight_sum += proj_n_len;
+    }
+
+    float ao = (weight_sum > 1e-4) ? clamp(vis_sum / weight_sum, 0.0, 1.0) : 1.0;
+
+    float far_fade = smoothstep(380.0, 820.0, z_c);
+    ao = mix(ao, 1.0, far_fade);
+
+    float strength = clamp(pc.intensity, 0.0, 2.0);
+    ao = mix(1.0, pow(ao, 0.65 + 0.65 * strength), clamp(strength, 0.0, 1.0));
+    if (strength > 1.0) {
+        ao = pow(ao, 1.0 + (strength - 1.0) * 0.65);
+    }
+
+    imageStore(dst_ao, px, vec4(clamp(ao, 0.0, 1.0), 0.0, 0.0, 0.0));
+}

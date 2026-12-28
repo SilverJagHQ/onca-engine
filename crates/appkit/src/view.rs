@@ -2867,10 +2867,12 @@ fn scale(receiver: Id) -> f64 {
     let window = unsafe { window_of(receiver) };
     // SAFETY: null or a window this crate made.
     let sdl = unsafe { crate::window::sdl_window(window) };
-    match sdl.is_null() {
+    let base = match sdl.is_null() {
         true => 1.0,
         false => sdl3::video::window_pixel_density(sdl) as f64,
-    }
+    };
+    // FIXME (ACCURACY): rtx-ultra multiplies backing scale for supersampling.
+    base * crate::rtx_bridge::supersample_scale()
 }
 
 /// `-init`, which is `-initWithFrame:` with an empty frame: sent, so a

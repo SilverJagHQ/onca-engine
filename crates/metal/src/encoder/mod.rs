@@ -283,6 +283,9 @@ pub(crate) struct CommandBuffer {
     /// Surfaces its passes and copies wrote, copied out at commit.
     surface_writes: Vec<Arc<SurfaceImage>>,
     framebuffers: Vec<vk::Framebuffer>,
+    /// Intermediate GPU images replaced on resize, destroyed once this
+    /// submission's fence completes.
+    pub(crate) retired_images: Vec<gpu::GpuImage>,
     /// Sub-encoders' secondary command buffers this one executes.
     secondaries: Vec<gpu::SecondaryContext>,
     /// Whether this is a parallel render sub-encoder's own command buffer,
@@ -291,6 +294,11 @@ pub(crate) struct CommandBuffer {
     secondary: bool,
     /// Whether that secondary command buffer has been ended.
     secondary_closed: bool,
+    /// Draws recorded into this secondary command buffer, folded back into
+    /// its parent parallel encoder for 3D scene pass classification.
+    secondary_draws: u32,
+    /// Depth-tested or depth-writing draws in this secondary command buffer.
+    secondary_depth_draws: u32,
     /// `ROSEMARY_PASS_OUT`: attachment readbacks written once the work is done.
     captures: Vec<crate::capture::Capture>,
     completion: Arc<CommandCompletion>,
@@ -355,6 +363,12 @@ pub(crate) struct Encoder {
     /// and the ordinal the capture of this pass is named by.
     capture_targets: Vec<crate::capture::Target>,
     capture_pass: Option<u64>,
+    /// Draw calls recorded in the active render pass (for 3D scene detection).
+    draw_count: u32,
+    /// Depth-tested or depth-writing draw calls in the active render pass.
+    depth_draw_count: u32,
+    /// Primary color + depth attachment summary for Onca 3D scene post-processing.
+    scene_pass: Option<crate::scene_post::ScenePassInfo>,
     /// Where the pass being recorded writes its visibility results.
     visibility: Option<VisibilityTarget>,
     /// The pipeline variant the last draw or dispatch used, with the state
@@ -685,7 +699,7 @@ impl CommandBuffer {
     }
 
     /// A descriptor set for `layout`, from a pool this command buffer owns.
-    pub(super) fn allocate_set(
+    pub(crate) fn allocate_set(
         &mut self,
         layout: vk::DescriptorSetLayout,
     ) -> Option<vk::DescriptorSet> {

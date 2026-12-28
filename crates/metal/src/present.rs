@@ -103,6 +103,7 @@ struct Presentation {
     /// When this use was handed to its window, which its `presentedTime`
     /// reports once the window is done with it.
     shown: Option<f64>,
+    present_id: u64,
 }
 
 /// When a drawable may reach the screen.
@@ -235,8 +236,9 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         else {
             return std::ptr::null_mut();
         };
-        width = w;
-        height = h;
+        let ss = crate::rtx::config().supersample_scale();
+        width = ((w as f32) * ss).round().max(1.0) as u32;
+        height = ((h as f32) * ss).round().max(1.0) as u32;
     }
     let pixel_format = send_u64(receiver, "pixelFormat");
     let pixel_format = if pixel_format == MTL_PIXEL_FORMAT_INVALID {
@@ -252,6 +254,15 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         ));
         return std::ptr::null_mut();
     }
+    let frame_present_id =
+        if (width >= 320 && height >= 200) || gpu.reflex().current_present_id() == 0 {
+            gpu.reflex().begin_frame(
+                &gpu.device,
+                gpu.lost.load(std::sync::atomic::Ordering::Acquire),
+            )
+        } else {
+            gpu.reflex().current_present_id()
+        };
     // Read before the cache is locked: either may run guest code.
     let refresh = (display_sync() && send_flag(receiver, "displaySyncEnabled") != 0).then(|| {
         let rate = layer_frame(receiver)
@@ -350,6 +361,12 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     // to spend.
     objc::arc::retain(receiver);
     let drawable = objc::arc::autorelease(objc::arc::retain(drawable as Id));
+    // SAFETY: a drawable of this crate's.
+    unsafe { object::body_ref::<Drawable>(drawable) }
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .present_id = frame_present_id;
     drop(cache);
     returned.release();
     drawable
@@ -1476,14 +1493,20 @@ fn show(drawable: Id, described: &Drawable) -> PresentAttempt {
             .into_iter()
             .map(|rect| (frame.window as usize, crate::swapchain::Region::from(rect)))
             .collect();
+    let present_id = described
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .present_id;
     let owner = objc::arc::retain(drawable) as usize;
-    match crate::swapchain::present_owned(
+    match crate::swapchain::present_owned_with_id(
         described.gpu,
         described.layer as usize,
         &frame,
         &texture.image,
         &covered,
         owner,
+        present_id,
     ) {
         Ok(Some(true)) => {
             gpu::milestone("presented frame");

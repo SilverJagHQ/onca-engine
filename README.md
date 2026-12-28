@@ -1,177 +1,81 @@
-> **Quadra's fork.** This is QuadraHQ's build of [microlift/rosemary](https://github.com/microlift/rosemary), kept on the
-> `quadra-vr` branch and released as `0.5.0-quadra.N` for x86-64 and aarch64 Linux. It carries the changes Quadra needs
-> before they reach upstream: performance work (see [docs/quadra-performance.md](docs/quadra-performance.md)), the
-> WebKit bridge, display sync and the video memory setting. Everything else is upstream's, GPL-3.0. Quadra installs
-> either this build or upstream's from its Rosemary settings.
+# onca-engine
 
-# Rosemary
+**`onca-engine`** is the custom Vulkan graphics and low-latency fork of [QuadraHQ/rosemary-fork](https://github.com/QuadraHQ/rosemary-fork) and upstream [microlift/rosemary](https://github.com/microlift/rosemary), built to power the [Onca](https://github.com/silverjagHQ/onca) Linux Roblox launcher (`rtx-ultra` branch).
 
-<a href="https://discord.gg/HUaPNwFwae">
-  <img alt="Discord" src="https://img.shields.io/discord/1558958766211338350?label=discord&cacheSeconds=3600">
-</a>
+All upstream macOS compatibility layer, Mach-O loader, AppKit, and Metal-to-Vulkan code remains licensed under **GPL-3.0** ([LICENSE](LICENSE)).
 
-Rosemary is a compatibility layer and high level emulator hybrid that 
-runs macOS applications across architectures and operating systems, pairing
-up as both a replacement to Rosetta 2 when Apple removes it, and a way to run
-macOS apps on non-macOS systems.
+---
 
-It combines two closely related projects:
+## Vulkan Pipeline Additions (`crates/metal` & `crates/appkit`)
 
-* a high-level x86-64 emulator built on the [Microlift](https://github.com/microlift/microlift) binary lifter and JIT
-* a macOS compatibility layer that reimplements Darwin APIs and Apple frameworks on non-macOS hosts.
+- **Texture Filtering (`crates/metal/src/resource/sampler.rs`):** Configurable up to **16× Anisotropic Filtering**, dynamic negative **Mipmap LOD Bias** (scaling automatically with active supersampling), and trilinear mip upgrade, guarded cleanly to avoid shadow maps, depth compares, and 2D UI samplers.
+- **3D Scene Post-Processing (`crates/metal/src/scene_post.rs`, `crates/metal/src/shaders/`):**
+  - Hooks render pass completion strictly before 2D CoreGui/HUD passes using depth-active draw tracking (`encoder/bind.rs`), temporal hysteresis, and a zero-stall 32-byte GPU depth-distribution guard (`scene_depth_prefilter.comp`).
+  - **Visibility-Bitmask GTAO (`scene_gtao.comp`):** `16×8` shared-memory depth tile, smooth 4th-order edge-weighted normal reconstruction, adaptive full/half depth sampling, and polynomial `fast_acos()`.
+  - **Fused Denoise & AgX (`scene_combine_agx.comp`):** `20×12` LDS 5×5 bilateral denoise, Jimenez multi-bounce AO with emissive protection, and dual HDR/LDR calibrated **AgX** / **AgX Punchy** with ratio-preserving LDR expansion, pre-inset C¹ highlight shoulder, and GPU temporal glare hue-anchoring.
+- **Supersampling, Downsample, Sharpening & Overlay (`crates/metal/src/swapchain/postprocess.rs`, `ui_overlay.rs`, `crates/metal/src/swapchain/shaders/`):**
+  - `1.00×`–`2.00×` internal supersampling via AppKit backing scale (`crates/appkit/src/rtx_bridge.rs`) with accurate pointer coordinate mapping.
+  - Linear-light separable anti-ringing **Lanczos-2** downsample into FP16 (`post_resolve.comp`), optional **FXAA 3.11** at native `1.00×`, and luma-preserving **AMD FidelityFX RCAS** (`post_rcas.comp`) with `18×10` LDS tiling, 2D UI/text step-edge protection, and triangular IGN dithering.
+  - Frosted-glass **`Insert`** tuning overlay (`post_overlay.comp`, `ui_overlay.rs`) with lock-free bypass when closed, real-time frametime/FPS telemetry, and live Before/After split-screen compare.
+  - Crisp edge-to-edge 90° window presentation by default (`swapchain/corners.rs`, `swapchain/mod.rs`), unlocking direct Wayland presentation with opt-in `window_corners`.
+- **Low Latency & Sync (`crates/metal/src/rtx.rs`, `gpu/submit.rs`, `present.rs`):** Full **`VK_NV_low_latency2`** (NVIDIA Reflex) markers and sleep pacing with automatic fallback frame pacing on AMD/Intel GPUs and live present-mode overrides (`Auto`, `Mailbox`, `Immediate`, `FIFO`).
 
-Rosemary aims to make macOS software portable across macOS and non-macOS systems while
-sharing one Mach-O loader, runtime, ABI bridge, and framework implementation. It
-is an experimental compatibility project rather than a drop-in replacement for
-Apple's Rosetta 2, and application coverage is still incomplete.
+---
 
-The runtime uses [`machish`](crates/machish) to load and link Mach-O images. Its
-framework crates provide cross-platform implementations of APIs such as
-Objective-C, Foundation, AppKit, CoreAudio, and IOKit. Together these pieces let
-the same runtime execute a host-architecture Mach-O directly or recompile an
-x86-64 image through Microlift.
+## Configuration
 
-Rosemary is designed with the following goals in mind:
+Settings load from `~/.config/onca/rtx_ultra.toml` (shared with the Onca launcher and `Insert` overlay) and can be overridden via environment variables:
 
-* Run x86-64 macOS applications through Microlift on supported host
-  architectures.
-* Run macOS applications on non-macOS hosts by translating Darwin behavior to
-  portable Rust, libc, and SDL3 implementations.
-* Share the loader, ABI definitions, shims, and framework implementations between
-  native and emulated execution instead of maintaining separate runtimes.
-* Prefer behavioral compatibility and correctness first, then improve application
-  coverage and performance incrementally.
-* Replace Rosetta 2 on macOS when Apple removes its general availability.
+| Variable | Example | Purpose |
+| :--- | :--- | :--- |
+| `ROSEMARY_RTX_SCALE` | `1.5` | Internal supersampling scale (`1.0`–`2.0`) |
+| `ROSEMARY_RTX_RCAS` | `0.35` | RCAS sharpening strength (`0.0`–`1.0`, or `off`) |
+| `ROSEMARY_RTX_AA` | `0` / `1` | FXAA 3.11 at native `1.0x` scale |
+| `ROSEMARY_RTX_AF` | `16` | Anisotropic filtering (`0`–`16`) |
+| `ROSEMARY_RTX_LOD_BIAS` | `-0.75` | Negative mipmap LOD bias |
+| `ROSEMARY_RTX_GTAO` | `1` | Enable 3D-only VBAO |
+| `ROSEMARY_RTX_TONEMAP` | `agx_punchy` | `off`, `agx`, or `agx_punchy` |
+| `ROSEMARY_RTX_REFLEX` | `boost` | `off`, `on`, or `boost` (`VK_NV_low_latency2`) |
+| `ROSEMARY_RTX_FPS_LIMIT` | `165` | Frame cap (`0` = uncapped) |
+| `ROSEMARY_RTX_PRESENT_MODE` | `mailbox` | `auto`, `mailbox`, `immediate`, `fifo` |
+| `ROSEMARY_RTX_WINDOW_CORNERS` | `0` | Opt-in rounded macOS corner mask (default `0`) |
+| `ONCA_TRACE_PASSES` | `1` | Log 3D render-pass classifier decisions |
 
-Rosemary currently has two execution backends:
-
-* `native` loads a slice matching the host CPU, links it to the available native
-  or reimplemented libraries, and calls it directly.
-* `emulated` recompiles an x86-64 slice through Microlift. On an x86-64 host,
-  native execution is normally selected because recompiling the same instruction
-  set provides no benefit.
-
-## Installing
-
-For non-development purposes, we recommend using our management application,
-[Butter](https://github.com/microlift/butter). It can automatically download
-prebuilt Rosemary binaries from our Github releases, and even build new commits
-from source if desired.
-
-For supported distribution packages without using Butter, see [our installation guide](docs/installing.md).
+---
 
 ## Building
 
-Rosemary uses the Rust 2024 edition and currently requires Rust 1.99 or newer.
-The Microlift and Microlift Wasmtime repositories are Git dependencies, so the
-build environment must be able to fetch them.
-
-Additionally, SDL 3.4.0 is required for GUI applications to run. Lower SDL
-versions may partially work, but are completely unsupported otherwise
-
-For a release build on the current host:
+Requires **Rust 1.99+** (2024 edition), **SDL 3.4+**, `pkg-config`, `libcurl`, `zlib`, and Vulkan loader/headers.
 
 ```sh
-cargo build --release --bin rosemary
+cargo build --release --locked --package rosemary --bin rosemary
 ```
 
-The resulting executable is `target/release/rosemary`. Release builds are
-strongly recommended for emulation; debug builds are substantially slower.
+The compiled binary is written to `target/release/rosemary`.
 
-### Nix development environment
+### Recompiling Shaders (optional)
 
-The repository includes a development flake for AArch64 and x86-64 hosts on both
-macOS and Linux. With Nix and flakes enabled, enter the complete development
-environment with:
+Pre-compiled, `spirv-val`-verified `.spv` binaries are checked into the repository. If you modify any `.comp` shader, recompile with `glslc -O` and validate with `spirv-val`:
 
 ```sh
-nix develop
+cd crates/metal/src/shaders
+glslc -O -fshader-stage=compute scene_depth_prefilter.comp -o scene_depth_prefilter.spv
+glslc -O -fshader-stage=compute -DDEPTH_MS scene_depth_prefilter.comp -o scene_depth_prefilter_ms.spv
+glslc -O -fshader-stage=compute scene_gtao.comp -o scene_gtao.spv
+glslc -O -fshader-stage=compute scene_combine_agx.comp -o scene_combine_rgba8.spv
+glslc -O -fshader-stage=compute -DOUT_FP16 scene_combine_agx.comp -o scene_combine_fp16.spv
+
+cd ../swapchain/shaders
+glslc -O -fshader-stage=compute post_resolve.comp -o post_resolve.spv
+glslc -O -fshader-stage=compute post_rcas.comp -o post_rcas.spv
+glslc -O -fshader-stage=compute post_overlay.comp -o post_overlay.spv
+
+spirv-val ../shaders/*.spv *.spv
 ```
 
-The shell provides the Rust toolchain and the build, runtime, and development
-dependencies needed to build Rosemary and its workspace components. From inside
-the shell, the normal Cargo commands work without any additional setup:
+---
 
-```sh
-cargo build --release --bin rosemary
-cargo test --release
-```
+## License & Attribution
 
-### Platform setup
-
-On macOS, install the Xcode command-line tools and SDL3 before building:
-
-```sh
-brew install sdl3 pkgconf
-```
-
-Rosemary for Macs can also be cross-compiled on Linux with
-`nix build .#rosemary-aarch64-darwin` (Apple silicon) or
-`nix build .#rosemary-x86_64-darwin` (Intel), against the Rosemary SDK rather
-than Apple's; see [docs/sdk.md](docs/sdk.md).
-
-On Alpine Linux, install the following dependencies first:
-
-```sh
-sudo apk add pkgconf sdl3-dev zlib-dev curl-dev glu-dev webkit2gtk-6.0 mesa rust cargo
-```
-
-musl support is experimental, and not all applications may run underneath it,
-though we encourage you to report issues faced with it anyway, as they likely
-are a sign of an incorrectly translated Darwin API.
-
-On Debian-based Linux systems, install the native build and runtime dependencies
-first:
-
-```sh
-sudo apt-get install build-essential pkg-config libcurl4-openssl-dev \
-    zlib1g-dev libsdl3-dev
-cargo build --release --bin rosemary
-```
-
-Note that Rosemary may not run properly on Debian stable since we require
-SDL 3.4.0 minimum.
-
-On FreeBSD, install the native build and runtime dependencies first:
-
-```sh
-sudo pkg install curl sdl3 pkgconf mesa-libs
-cargo build --release --bin rosemary
-```
-
-Releases also carry a prebuilt FreeBSD binary; see
-[docs/installing.md](docs/installing.md#freebsd).
-
-FreeBSD support is newer than the Linux port, and might not be at parity.
-In particular, some code paths are not updated to use our `starnix` abstraction,
-and may result in inconsistencies, and web views (`WKWebView`) are not available
-yet, since the WebKit compositor is built on Linux's smithay. Bug reports are
-welcome, they are generally a sign of unportable code.
-
-Rosemary can be cross-compiled for Windows with `cargo xwin`, and runs there or
-under Wine with some limitations; see [docs/windows.md](docs/windows.md).
-
-Development from a macOS host can also use the configured Debian container:
-
-```sh
-tools/linux-sync.sh --vendor  # first run, or after dependencies change
-tools/linux-sync.sh
-```
-
-Read the header of [`tools/linux-sync.sh`](tools/linux-sync.sh) for the one-time
-container setup and dependency details.
-
-## Running
-
-Rosemary automatically uses a native Mach-O slice when one matches the host and
-falls back to an available emulated slice. A backend can also be selected
-explicitly:
-
-```sh
-target/release/rosemary /path/to/application [args...]
-target/release/rosemary --emulated /path/to/application [args...]
-target/release/rosemary --native /path/to/application [args...]
-```
-
-See [`docs/usage.md`](docs/usage.md) for runtime options and environment
-variables.
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE).  
+Upstream runtime by [microlift/rosemary](https://github.com/microlift/rosemary) and [QuadraHQ/rosemary-fork](https://github.com/QuadraHQ/rosemary-fork).

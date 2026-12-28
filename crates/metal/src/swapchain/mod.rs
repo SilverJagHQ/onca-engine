@@ -1,6 +1,8 @@
 mod corners;
+mod postprocess;
 mod present;
 mod scene;
+mod ui_overlay;
 use scene::{SceneBlender, SceneLayer, ScenePlacement, ScenePrepared, SceneRollbackLayer};
 #[cfg(test)]
 mod tests;
@@ -295,10 +297,14 @@ struct Swapchain {
     /// For a window whose surface shows its alpha, the pass that makes its
     /// content opaque and rounds its corners. `None` presents opaque.
     corners: Option<corners::Corners>,
+    /// Linear-light Lanczos-2 / FXAA + AMD FidelityFX RCAS + Onca RTX Ultra overlay.
+    postprocess: Option<postprocess::PostProcessor>,
     pool: vk::CommandPool,
     frames: Vec<Frame>,
     frame: usize,
     present_mode: vk::PresentModeKHR,
+    present_mode_generation: u64,
+    reflex_present_id: u64,
     /// Metal layers accumulate in an offscreen image independently of Vulkan
     /// WSI pacing. The presentation worker publishes the latest window image.
     composite_dirty: bool,
@@ -437,6 +443,7 @@ struct PreparedPresent {
     done: vk::Fence,
     composite: Option<vk::Image>,
     transfers: PresentTransfers,
+    present_id: u64,
 }
 
 /// What `finish_present` copies, fixed before acquisition so every scratch
@@ -464,6 +471,7 @@ struct AcquireRequest {
 #[derive(Clone, Copy)]
 struct PresentSource {
     image: vk::Image,
+    view: vk::ImageView,
     format: vk::Format,
     width: u32,
     height: u32,
@@ -473,6 +481,7 @@ impl From<&GpuImage> for PresentSource {
     fn from(image: &GpuImage) -> Self {
         Self {
             image: image.image,
+            view: image.view,
             format: image.format,
             width: image.width,
             height: image.height,
@@ -571,6 +580,28 @@ fn wake_compositor_worker(entry: &WindowSwapchain) {
         worker.thread().unpark();
     }
     entry.wake.notify_all();
+}
+
+/// Wake idle compositors whose windows retain an offscreen composite so
+/// toggling or dragging the Onca RTX Ultra overlay updates even on static menus.
+pub(super) fn request_overlay_redraw() {
+    let entries: Vec<Arc<WindowSwapchain>> = SWAPCHAINS
+        .lock()
+        .expect("window swapchains")
+        .as_ref()
+        .map(|all| all.values().cloned().collect())
+        .unwrap_or_default();
+    for entry in entries {
+        if let Ok(mut state) = entry.state.try_lock()
+            && state.composite.is_some()
+            && state.direct.is_none()
+        {
+            state.composite_dirty = true;
+            state.composite_dirty_since = Some(Instant::now());
+            drop(state);
+            wake_compositor_worker(&entry);
+        }
+    }
 }
 
 /// AppKit only transfers value snapshots. It never waits for an in-flight
@@ -1206,6 +1237,7 @@ pub(crate) fn present_nonblocking(
 
 /// Present a command buffer's drawable, consuming its retained `owner` on
 /// every return path. A successful copy holds it until the frame fence wakes.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn present_owned(
     gpu: &'static Gpu,
     layer: usize,
@@ -1214,7 +1246,19 @@ pub(crate) fn present_owned(
     holes: &[(usize, Region)],
     owner: usize,
 ) -> Result<Option<bool>, String> {
-    present_impl(
+    present_owned_with_id(gpu, layer, frame, source, holes, owner, 0)
+}
+
+pub(crate) fn present_owned_with_id(
+    gpu: &'static Gpu,
+    layer: usize,
+    frame: &appkit::view::Frame,
+    source: &GpuImage,
+    holes: &[(usize, Region)],
+    owner: usize,
+    present_id: u64,
+) -> Result<Option<bool>, String> {
+    present_impl_with_id(
         gpu,
         layer,
         frame,
@@ -1222,6 +1266,7 @@ pub(crate) fn present_owned(
         holes,
         Some(owner),
         None,
+        present_id,
         #[cfg(test)]
         false,
     )
@@ -1237,7 +1282,7 @@ pub(crate) fn present_backing_nonblocking(
     holes: &[(usize, Region)],
 ) -> Result<Option<bool>, String> {
     let lease = Arc::clone(&source);
-    present_impl(
+    present_impl_with_id(
         gpu,
         layer,
         frame,
@@ -1245,11 +1290,13 @@ pub(crate) fn present_backing_nonblocking(
         holes,
         None,
         Some(lease),
+        0,
         #[cfg(test)]
         false,
     )
 }
 
+#[cfg(test)]
 fn present_impl(
     gpu: &'static Gpu,
     layer: usize,
@@ -1258,6 +1305,30 @@ fn present_impl(
     holes: &[(usize, Region)],
     owner: Option<usize>,
     backing: Option<Arc<BackingImageLease>>,
+    synthetic_scene: bool,
+) -> Result<Option<bool>, String> {
+    present_impl_with_id(
+        gpu,
+        layer,
+        frame,
+        source,
+        holes,
+        owner,
+        backing,
+        0,
+        synthetic_scene,
+    )
+}
+
+fn present_impl_with_id(
+    gpu: &'static Gpu,
+    layer: usize,
+    frame: &appkit::view::Frame,
+    source: &GpuImage,
+    holes: &[(usize, Region)],
+    owner: Option<usize>,
+    backing: Option<Arc<BackingImageLease>>,
+    present_id: u64,
     #[cfg(test)] synthetic_scene: bool,
 ) -> Result<Option<bool>, String> {
     let mut owner = SourceOwner(owner);
@@ -1573,10 +1644,17 @@ fn present_impl(
         width: frame.window_width.max(1),
         height: frame.window_height.max(1),
     };
+    if present_id > 0 {
+        swapchain.reflex_present_id = present_id;
+    }
     // Defer all potentially unbounded VkQueueWaitIdle/vkWaitForFences calls
     // to the window-local worker, including a previously retired swapchain.
     // No new layer is registered before recreation completes.
-    if swapchain.pending_rebuild.is_some() || swapchain.retired || swapchain.requested != extent {
+    if swapchain.pending_rebuild.is_some()
+        || swapchain.retired
+        || swapchain.requested != extent
+        || swapchain.present_mode_generation != crate::rtx::config().present_mode_generation()
+    {
         swapchain.pending_rebuild = Some(extent);
         ensure_resize_worker(window, &window_swapchain);
         wake_resize_worker(&window_swapchain);
@@ -4588,7 +4666,9 @@ impl Swapchain {
     /// Present the whole layer accumulator once instead of placing one
     /// WSI entry in the display queue for each Metal layer update.
     fn prepare_composite(&mut self, window: sdl3::Window) -> Result<PreparedComposite, String> {
-        if self.retired {
+        if self.retired
+            || self.present_mode_generation != crate::rtx::config().present_mode_generation()
+        {
             self.rebuild(self.requested)?;
         }
         let direct = self.direct.is_some();
@@ -4957,9 +5037,26 @@ impl Swapchain {
         }
         drop(wsi);
         // Only a window made with room for rounded corners has a surface
-        // that shows alpha; see `appkit::window`.
+        // that shows alpha; see `appkit::window`. Keep opaque 90-degree corners
+        // by default when the Onca post-processing pipeline is active so Linux
+        // windows fill edge-to-edge without black cutout triangles, while still
+        // preserving translucent guest popups and opt-in `window_corners`.
         let transparent = snapshot.flags & sdl3::video::flags::TRANSPARENT != 0;
-        let corners = match transparent {
+        let guest_alpha = appkit::window::shows_guest_alpha(window);
+        let postprocess = if cfg!(test) || guest_alpha {
+            None
+        } else {
+            postprocess::PostProcessor::new(gpu)
+                .inspect_err(|reason| {
+                    gpu::trace(format!(
+                        "Onca RTX post-processor unavailable, presenting raw: {reason}"
+                    ))
+                })
+                .ok()
+        };
+        let want_corners =
+            transparent && (postprocess.is_none() || crate::rtx::config().window_corners());
+        let corners = match want_corners {
             true => corners::Corners::new(gpu)
                 .inspect_err(|reason| {
                     gpu::trace(format!(
@@ -5010,10 +5107,13 @@ impl Swapchain {
             #[cfg(test)]
             wsi_publishes: 0,
             corners,
+            postprocess,
             pool: pool.take(),
             frames: frames.take(),
             frame: 0,
             present_mode: vk::PresentModeKHR::FIFO,
+            present_mode_generation: crate::rtx::config().present_mode_generation(),
+            reflex_present_id: 0,
             composite_dirty: false,
             composite_shape: None,
             composite_dirty_since: None,
@@ -5084,7 +5184,14 @@ impl Swapchain {
             surface_api.get_physical_device_surface_present_modes(self.gpu.physical, self.surface)
         }
         .map_err(|error| format!("vkGetPhysicalDeviceSurfacePresentModesKHR failed: {error:?}"))?;
+        let present_mode_generation = crate::rtx::config().present_mode_generation();
         let present_mode = choose_present_mode(&present_modes);
+        if self.postprocess.is_some()
+            && !crate::rtx::config().window_corners()
+            && self.corners.take().is_some()
+        {
+            appkit::decor::presented_opaque(self.window as sdl3::Window);
+        }
         let alpha = composite_alpha(&capabilities, self.corners.is_some());
 
         // `0xffff_ffff` in either direction is a surface which takes its size
@@ -5129,7 +5236,9 @@ impl Swapchain {
             "window swapchain: present modes {present_modes:?}, selected {present_mode:?}, images min={} max={} requested={count}",
             capabilities.min_image_count, capabilities.max_image_count
         ));
-        let info = vk::SwapchainCreateInfoKHR::default()
+        let mut latency_info =
+            vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+        let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
             .image_format(chosen.format)
@@ -5149,11 +5258,15 @@ impl Swapchain {
             } else {
                 self.handle
             });
+        if self.gpu.reflex().supported() {
+            info = info.push_next(&mut latency_info);
+        }
         // A prior attempt retired this handle, even if a later allocation
         // failed. The driver may reject an unrelated new swapchain while the
         // retired old one still occupies the native window. Rebuild called
         // idle() first, so it is safe to destroy this old handle now.
         if self.retired && self.handle != vk::SwapchainKHR::null() {
+            self.gpu.reflex().unregister_swapchain(self.handle);
             unsafe { api.destroy_swapchain(self.handle, None) };
             self.handle = vk::SwapchainKHR::null();
         }
@@ -5284,7 +5397,13 @@ impl Swapchain {
         // All fallible allocations and copies completed.
         let blitted = blitted.take();
         let presented = presented.take();
-        let old = std::mem::replace(&mut self.handle, handle.take());
+        let new_handle = handle.take();
+        let old = std::mem::replace(&mut self.handle, new_handle);
+        self.gpu.reflex().replace_swapchain(
+            old,
+            new_handle,
+            extent.width >= 320 && extent.height >= 200,
+        );
         if old != vk::SwapchainKHR::null() {
             // SAFETY: retired by the creation above, and every submission
             // touching its images has been waited for by the caller.
@@ -5305,6 +5424,7 @@ impl Swapchain {
         self.acquired_unsubmitted = None;
         self.retired = false;
         self.present_mode = present_mode;
+        self.present_mode_generation = present_mode_generation;
         self.composite_dirty = keep_fifo || keep_direct;
         self.composite_shape = None;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
@@ -5325,6 +5445,9 @@ impl Swapchain {
         }
         if let Some(corners) = self.corners.as_mut() {
             corners.forget_output();
+        }
+        if let Some(postprocess) = self.postprocess.as_mut() {
+            postprocess.forget_targets();
         }
         Ok(())
     }
@@ -5539,6 +5662,32 @@ impl Swapchain {
             corners.prepare(self.extent.width, self.extent.height)?;
         }
         let transfers = self.plan_present_transfers(frame, source, regions, direct)?;
+        if let Some(postprocess) = self.postprocess.as_mut() {
+            let (src_w, src_h, dst_w, dst_h) = if let Some((from, into)) = transfers.direct {
+                (
+                    (from[1].x - from[0].x).max(0) as u32,
+                    (from[1].y - from[0].y).max(0) as u32,
+                    (into[1].x - into[0].x).max(0) as u32,
+                    (into[1].y - into[0].y).max(0) as u32,
+                )
+            } else if let Some(clipped) = transfers.logical {
+                let w = (clipped[1].x - clipped[0].x).max(0) as u32;
+                let h = (clipped[1].y - clipped[0].y).max(0) as u32;
+                (w, h, w, h)
+            } else {
+                (0, 0, 0, 0)
+            };
+            if dst_w > 0 && dst_h > 0 && src_w > 0 && src_h > 0 {
+                let (need_post, need_overlay) =
+                    postprocess::PostProcessor::should_run(src_w, src_h, dst_w, dst_h);
+                postprocess.prepare(
+                    self.extent.width,
+                    self.extent.height,
+                    need_post,
+                    need_overlay,
+                )?;
+            }
+        }
 
         let in_flight = frame_slots(self.present_mode);
         let slot = self.frame % in_flight;
@@ -5583,6 +5732,11 @@ impl Swapchain {
                 done,
                 composite,
                 transfers,
+                present_id: if self.reflex_present_id > 0 {
+                    self.reflex_present_id
+                } else {
+                    self.gpu.reflex().current_present_id()
+                },
             },
             AcquireRequest {
                 handle: self.handle,
@@ -5665,6 +5819,7 @@ impl Swapchain {
             done,
             composite,
             transfers,
+            present_id,
         } = prepared;
         self.frames[slot].acquire_pending = true;
         // Until a successful queue submission consumes the acquired
@@ -5722,6 +5877,7 @@ impl Swapchain {
                 .map_err(|error| format!("vkBeginCommandBuffer failed with {error:?}"))?;
         }
 
+        let mut telemetry_extents: Option<((u32, u32), (u32, u32))> = None;
         // SAFETY: recording into a command buffer this call owns; every image
         // named below belongs to this device.
         unsafe {
@@ -5786,7 +5942,7 @@ impl Swapchain {
                         (composite, format),
                     )?;
                     let accumulated = self.composite.as_ref().expect("made above");
-                    let shown = match &self.corners {
+                    let (shown_image, shown_view, shown_format, shown_size) = match &self.corners {
                         Some(corners) => {
                             let shape = self.composite_shape.unwrap_or_else(|| {
                                 corners::Shape::of(
@@ -5797,7 +5953,9 @@ impl Swapchain {
                             });
                             (
                                 corners.record(command_buffer, slot, accumulated, shape),
+                                corners.output_view(),
                                 corners::FORMAT,
+                                (self.extent.width, self.extent.height),
                             )
                         }
                         None => {
@@ -5812,30 +5970,136 @@ impl Swapchain {
                                 vk::AccessFlags::TRANSFER_WRITE,
                                 vk::AccessFlags::TRANSFER_READ,
                             );
-                            (composite, accumulated.format)
+                            (
+                                composite,
+                                accumulated.view,
+                                accumulated.format,
+                                (accumulated.width, accumulated.height),
+                            )
                         }
                     };
                     if let Some(clipped) = logical {
-                        self.transfer_for_display(
-                            command_buffer,
-                            shown,
-                            clipped,
-                            (target, self.format),
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            clipped,
-                        )?;
+                        let dst_w = (clipped[1].x - clipped[0].x).max(0) as u32;
+                        let dst_h = (clipped[1].y - clipped[0].y).max(0) as u32;
+                        telemetry_extents = Some(((source.width, source.height), (dst_w, dst_h)));
+                        let preserve_alpha = self.corners.is_some();
+                        let post = match self.postprocess.as_mut() {
+                            Some(pp) => pp.record(
+                                command_buffer,
+                                slot,
+                                shown_image,
+                                shown_view,
+                                shown_format,
+                                shown_size,
+                                clipped,
+                                clipped,
+                                self.format,
+                                preserve_alpha,
+                            )?,
+                            None => None,
+                        };
+                        if let Some(out) = post {
+                            let post_from = [
+                                vk::Offset3D { x: 0, y: 0, z: 0 },
+                                vk::Offset3D {
+                                    x: dst_w as i32,
+                                    y: dst_h as i32,
+                                    z: 1,
+                                },
+                            ];
+                            if out.direct_copy {
+                                copy_or_blit(
+                                    device,
+                                    command_buffer,
+                                    (out.image, out.format),
+                                    post_from,
+                                    (target, self.format),
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    clipped,
+                                );
+                            } else {
+                                self.transfer_for_display(
+                                    command_buffer,
+                                    (out.image, out.format),
+                                    post_from,
+                                    (target, self.format),
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    clipped,
+                                )?;
+                            }
+                        } else {
+                            self.transfer_for_display(
+                                command_buffer,
+                                (shown_image, shown_format),
+                                clipped,
+                                (target, self.format),
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                clipped,
+                            )?;
+                        }
                     }
                 }
                 None => {
                     if let Some((from, into)) = transfers.direct {
-                        self.transfer_for_display(
-                            command_buffer,
-                            (source.image, source.format),
-                            from,
-                            (target, self.format),
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            into,
-                        )?;
+                        let src_w = (from[1].x - from[0].x).max(0) as u32;
+                        let src_h = (from[1].y - from[0].y).max(0) as u32;
+                        let dst_w = (into[1].x - into[0].x).max(0) as u32;
+                        let dst_h = (into[1].y - into[0].y).max(0) as u32;
+                        telemetry_extents = Some(((src_w, src_h), (dst_w, dst_h)));
+                        let post = match self.postprocess.as_mut() {
+                            Some(pp) => pp.record(
+                                command_buffer,
+                                slot,
+                                source.image,
+                                source.view,
+                                source.format,
+                                (source.width, source.height),
+                                from,
+                                into,
+                                self.format,
+                                false,
+                            )?,
+                            None => None,
+                        };
+                        if let Some(out) = post {
+                            let post_from = [
+                                vk::Offset3D { x: 0, y: 0, z: 0 },
+                                vk::Offset3D {
+                                    x: dst_w as i32,
+                                    y: dst_h as i32,
+                                    z: 1,
+                                },
+                            ];
+                            if out.direct_copy {
+                                copy_or_blit(
+                                    device,
+                                    command_buffer,
+                                    (out.image, out.format),
+                                    post_from,
+                                    (target, self.format),
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    into,
+                                );
+                            } else {
+                                self.transfer_for_display(
+                                    command_buffer,
+                                    (out.image, out.format),
+                                    post_from,
+                                    (target, self.format),
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    into,
+                                )?;
+                            }
+                        } else {
+                            self.transfer_for_display(
+                                command_buffer,
+                                (source.image, source.format),
+                                from,
+                                (target, self.format),
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                into,
+                            )?;
+                        }
                     }
                 }
             }
@@ -5854,11 +6118,12 @@ impl Swapchain {
             if let Some(error) = injected_submit {
                 return Err(format!("injected vkQueueSubmit failure: {error:?}"));
             }
-            self.gpu.submit_synchronized(
+            self.gpu.submit_synchronized_for_present(
                 command_buffer,
                 done,
                 &[(acquired, vk::PipelineStageFlags::TRANSFER)],
                 &[blitted],
+                present_id,
             )
         })?;
         // The acquire semaphore is consumed only after vkQueueSubmit succeeds.
@@ -5870,7 +6135,8 @@ impl Swapchain {
 
         crate::stats::count(crate::stats::Counter::QueuePresentCalls);
         let result = crate::stats::timed(crate::stats::Counter::QueuePresentMicros, || {
-            self.gpu.present(self.handle, index, blitted, present_fence)
+            self.gpu
+                .present(self.handle, index, blitted, present_fence, present_id)
         });
         // The fault-injection test lets real Vulkan finish its queue operation,
         // then replaces its result to exercise the post-acquire error path.
@@ -5891,6 +6157,14 @@ impl Swapchain {
         }
         match result {
             Ok(suboptimal) => {
+                if let Some((src_ext, dst_ext)) = telemetry_extents {
+                    crate::rtx::telemetry().record_present(
+                        src_ext,
+                        dst_ext,
+                        self.gpu.reflex().supported(),
+                        self.present_mode,
+                    );
+                }
                 if suboptimal {
                     // The image still reached the window; the next frame is
                     // the one that gets a swapchain matching it.
@@ -6059,6 +6333,7 @@ fn acquire_image(
 impl Drop for Swapchain {
     fn drop(&mut self) {
         self.idle();
+        self.postprocess = None;
         // If both queue submissions failed, the WSI acquire may still be
         // scheduling its semaphore signal. The separate acquire fence proves
         // completion of that signal; queue idle alone does not.
@@ -6076,6 +6351,7 @@ impl Drop for Swapchain {
         if self.handle != vk::SwapchainKHR::null()
             && let Some(api) = self.gpu.swapchain_api()
         {
+            self.gpu.reflex().unregister_swapchain(self.handle);
             // SAFETY: teardown has finished references to this swapchain.
             unsafe { api.destroy_swapchain(self.handle, None) };
         }

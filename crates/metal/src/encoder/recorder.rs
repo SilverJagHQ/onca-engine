@@ -203,6 +203,7 @@ pub(super) struct CommitPacket {
     pub scheduled_handlers: Vec<OwnedBlock>,
     pub completed_handlers: Vec<OwnedBlock>,
     pub presents: Vec<OwnedObjcRef>,
+    pub present_id: u64,
 }
 
 /// Ops of one command buffer, and its commit if they end with it.

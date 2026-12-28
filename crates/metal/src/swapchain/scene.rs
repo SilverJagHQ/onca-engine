@@ -1679,6 +1679,7 @@ impl Swapchain {
             .map(|&(width, height)| {
                 scene_image_bytes(PresentSource {
                     image: vk::Image::null(),
+                    view: vk::ImageView::null(),
                     width,
                     height,
                     format: self.format,
@@ -1700,6 +1701,7 @@ impl Swapchain {
                     .map(|&(width, height)| {
                         scene_image_bytes(PresentSource {
                             image: vk::Image::null(),
+                            view: vk::ImageView::null(),
                             width,
                             height,
                             format: self.format,
@@ -1784,6 +1786,7 @@ impl Swapchain {
             }
             let required = scene_image_bytes(PresentSource {
                 image: vk::Image::null(),
+                view: vk::ImageView::null(),
                 width,
                 height,
                 format: description.format,

@@ -92,9 +92,12 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             snapshots: Vec::new(),
             surface_writes: Vec::new(),
             framebuffers: Vec::new(),
+            retired_images: Vec::new(),
             secondaries: Vec::new(),
             secondary: true,
             secondary_closed: false,
+            secondary_draws: 0,
+            secondary_depth_draws: 0,
             captures: Vec::new(),
             completion: Arc::new(CommandCompletion::new()),
             recording: true,
@@ -194,6 +197,11 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
             parent.occlusion.adopt(&mut command.occlusion);
             command.retained_set.clear();
             parent.retained.append(&mut command.retained);
+            parent.retired_images.append(&mut command.retired_images);
+            inner.draw_count = inner.draw_count.saturating_add(command.secondary_draws);
+            inner.depth_draw_count = inner
+                .depth_draw_count
+                .saturating_add(command.secondary_depth_draws);
             parent.secondaries.push(gpu::SecondaryContext {
                 pool: command.pool,
                 command_buffer: command.command_buffer,

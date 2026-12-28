@@ -188,9 +188,7 @@ pub(crate) struct RenderPassDescriptor {
 /// shader runs.
 pub(super) fn trace_pass(key: &RenderPassKey, width: u32, height: u32) {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    #[static_init::dynamic]
-    static ENABLED: bool = std::env::var_os("ROSEMARY_TRACE_PASSES").is_some();
-    if !*ENABLED {
+    if !crate::scene_post::trace_passes_enabled() {
         return;
     }
     let line = format!(
@@ -660,6 +658,8 @@ struct Attachments {
     /// Fresh private textures whose creating references are transferred to
     /// the command after it retains them.
     owned_textures: Vec<Id>,
+    /// Primary color + depth attachment summary for 3D scene post-processing.
+    scene_pass: Option<crate::scene_post::ScenePassInfo>,
 }
 
 /// Record the sample count one attachment brings to a pass.
@@ -707,6 +707,16 @@ fn gather_attachments(
     let mut height = u32::MAX;
     let mut textures = Vec::new();
     let mut owned_textures = Vec::new();
+    let mut scene_color: Option<(vk::Image, vk::ImageView, vk::Format, u32, u32, bool)> = None;
+    let mut scene_depth: Option<(
+        vk::Image,
+        vk::ImageView,
+        vk::Format,
+        vk::SampleCountFlags,
+        bool,
+        u32,
+        u32,
+    )> = None;
     // The targets only matter to `ROSEMARY_PASS_OUT`, and naming each one
     // formats a string.
     let capturing = crate::capture::enabled();
@@ -748,6 +758,23 @@ fn gather_attachments(
             .push(subpass_resolve.map(|target| target.format));
         if let Some(target) = &resolve {
             textures.push(color.resolve_texture);
+            if index == 0 {
+                // SAFETY: only a texture of this crate's is attached.
+                let res_tex = unsafe { object::body_ref::<Texture>(color.resolve_texture) };
+                let res_view = if res_tex.image.levels == 1 && res_tex.image.layers == 1 {
+                    res_tex.image.view
+                } else {
+                    res_tex.attachment_view(target.level, target.slice)
+                };
+                scene_color = Some((
+                    target.image,
+                    res_view,
+                    target.format,
+                    target.level,
+                    target.slice,
+                    res_tex.image.usage.contains(vk::ImageUsageFlags::SAMPLED),
+                ));
+            }
             if multisampled {
                 resolve_mask |= 1 << packed_index;
                 resolve_views.push(target.view);
@@ -764,6 +791,20 @@ fn gather_attachments(
                     aspect: vk::ImageAspectFlags::COLOR,
                 });
             }
+        } else if index == 0 && !multisampled {
+            let col_view = if texture.image.levels == 1 && texture.image.layers == 1 {
+                texture.image.view
+            } else {
+                texture.attachment_view(level, color_slice)
+            };
+            scene_color = Some((
+                source_image,
+                col_view,
+                format,
+                level,
+                color_slice,
+                texture.image.usage.contains(vk::ImageUsageFlags::SAMPLED),
+            ));
         }
         if capturing {
             capture_targets.push(crate::capture::Target {
@@ -957,6 +998,49 @@ fn gather_attachments(
         } else {
             aspect_resolve(gpu, attachment, format, vk::ImageAspectFlags::DEPTH)
         };
+        if load_op(attachment.load_action) == vk::AttachmentLoadOp::CLEAR {
+            crate::scene_post::note_depth_clear(
+                gpu,
+                source_image,
+                descriptor.depth.clear_depth as f32,
+            );
+            if let Some(resolve) = &resolve
+                && !resolve.resolve.depth_mode.is_empty()
+            {
+                crate::scene_post::note_depth_clear(
+                    gpu,
+                    resolve.image,
+                    descriptor.depth.clear_depth as f32,
+                );
+            }
+        }
+        if let Some(resolve) = &resolve
+            && !resolve.resolve.depth_mode.is_empty()
+        {
+            // SAFETY: only a texture of this crate's is attached.
+            let res_tex = unsafe { object::body_ref::<Texture>(resolve.texture) };
+            if res_tex.image.levels == 1 && res_tex.image.layers == 1 {
+                scene_depth = Some((
+                    resolve.image,
+                    res_tex.image.view,
+                    format,
+                    vk::SampleCountFlags::TYPE_1,
+                    res_tex.image.usage.contains(vk::ImageUsageFlags::SAMPLED),
+                    resolve.level,
+                    resolve.slice,
+                ));
+            }
+        } else if texture.image.levels == 1 && texture.image.layers == 1 {
+            scene_depth = Some((
+                source_image,
+                texture.image.view,
+                format,
+                texture.image.samples,
+                texture.image.usage.contains(vk::ImageUsageFlags::SAMPLED),
+                level,
+                depth_slice,
+            ));
+        }
         if let Some(resolve) = resolve {
             textures.push(resolve.texture);
             if multisampled {
@@ -1164,6 +1248,41 @@ fn gather_attachments(
         }
         textures.push(attachment.texture);
     }
+    let scene_pass = match (scene_color, scene_depth) {
+        (
+            Some((color_image, color_view, color_format, color_level, color_slice, color_sampled)),
+            Some((
+                depth_image,
+                depth_view,
+                depth_format,
+                depth_samples,
+                depth_sampled,
+                depth_level,
+                depth_slice,
+            )),
+        ) => Some(crate::scene_post::ScenePassInfo {
+            color_image,
+            color_view,
+            color_format,
+            color_level,
+            color_slice,
+            color_sampled,
+            color_count: key.colors.len(),
+            depth_image,
+            depth_view,
+            depth_format,
+            depth_samples,
+            depth_sampled,
+            depth_level,
+            depth_slice,
+            depth_clear: descriptor.depth.clear_depth as f32,
+            depth_load_clear: load_op(descriptor.depth.load_action) == vk::AttachmentLoadOp::CLEAR,
+            width: width.max(1),
+            height: height.max(1),
+            samples: key.samples,
+        }),
+        _ => None,
+    };
     Ok(Attachments {
         key,
         views,
@@ -1179,6 +1298,7 @@ fn gather_attachments(
         height,
         textures,
         owned_textures,
+        scene_pass,
     })
 }
 
@@ -1233,6 +1353,7 @@ pub(crate) fn begin_render_pass(
         height,
         textures,
         owned_textures,
+        scene_pass,
     } = attachments;
     if views.is_empty() {
         for texture in owned_textures {
@@ -1288,6 +1409,9 @@ pub(crate) fn begin_render_pass(
     };
     trace_pass(&key, width, height);
     encoder.capture_pass = crate::capture::claim();
+    encoder.draw_count = 0;
+    encoder.depth_draw_count = 0;
+    encoder.scene_pass = scene_pass;
     encoder.resolve_mask = resolve_mask;
     encoder.depth_resolve = key.depth_resolve;
     encoder.in_render_pass = true;

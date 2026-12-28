@@ -91,6 +91,7 @@ mod pdf;
 mod popup;
 pub mod raster;
 mod responder;
+pub mod rtx_bridge;
 pub mod screen;
 pub mod script;
 mod scroll;

@@ -485,7 +485,8 @@ impl Gpu {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
         if description.usage & USAGE_RENDER_TARGET != 0 || description.usage == 0 {
-            usage |= match aspect_of(description.format) {
+            let aspect = aspect_of(description.format);
+            usage |= match aspect {
                 aspect
                     if aspect.intersects(
                         vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
@@ -495,6 +496,21 @@ impl Gpu {
                 }
                 _ => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
+            // FIXME (ACCURACY): expose 2D depth and non-integer single-sample color
+            // attachments for compute shader sampling so Onca RTX Ultra can run
+            // 3D-only VBAO/XeGTAO and AgX before 2D HUD passes without extra copies.
+            if description.image_type == vk::ImageType::TYPE_2D {
+                let sample_depth = aspect.contains(vk::ImageAspectFlags::DEPTH)
+                    && (samples == vk::SampleCountFlags::TYPE_1
+                        || self.depth_sampled_counts.contains(samples));
+                let sample_color = !aspect
+                    .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+                    && samples == vk::SampleCountFlags::TYPE_1
+                    && !is_integer(description.format);
+                if sample_depth || sample_color {
+                    usage |= vk::ImageUsageFlags::SAMPLED;
+                }
+            }
         }
         if description.usage == 0 {
             usage |= vk::ImageUsageFlags::SAMPLED;

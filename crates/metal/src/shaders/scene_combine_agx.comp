@@ -1,0 +1,336 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Fused 3D-only pass (16x8 workgroup with LDS bilateral cache):
+//  1) GPU flat/UI-plane depth guard from depth_prefilter's log2 depth bitmask
+//  2) 5x5 Depth-aware edge-preserving bilateral AO denoise from shared memory
+//  3) Jimenez Multi-Bounce colored AO with emissive headlight/neon protection
+//  4) Calibrated AgX (+ AgX Punchy) with ratio-preserving LDR expansion,
+//     pre-inset soft highlight shoulder, and temporal dark->bright hue anchor
+//  5) Exact Split-Screen Before/After divider compliance + IGN dithering
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D color_tex;
+layout(set = 0, binding = 1) uniform texture2D view_z_tex;
+layout(set = 0, binding = 2) uniform texture2D ao_tex;
+layout(set = 0, binding = 3) uniform sampler point_clamp;
+#ifdef OUT_FP16
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D dst_out;
+#else
+layout(set = 0, binding = 4, rgba8) writeonly uniform image2D dst_out;
+#endif
+layout(std430, set = 0, binding = 5) buffer SceneStats {
+    uint depth_bins;
+    uint geom_samples;
+    uint luma_sum_fixed;
+    uint luma_tiles;
+    float ema_luma;
+    float spike_factor;
+    uint initialized;
+    uint pad;
+} stats;
+
+layout(push_constant) uniform CombinePush {
+    uvec2 size;
+    float ao_intensity;
+    float exposure;
+    float contrast;
+    float split_x;
+    uint flags;
+    uint frame_index;
+} pc;
+
+const uint FLAG_AO_ENABLED     = 1u;
+const uint FLAG_TONEMAP_AGX    = 2u;
+const uint FLAG_TONEMAP_PUNCHY = 4u;
+const uint FLAG_SRC_SRGB_HW    = 8u;
+const uint FLAG_SRC_HDR        = 16u;
+const uint FLAG_DST_SRGB       = 32u;
+const uint FLAG_SWAP_RB        = 64u;
+const uint FLAG_SPLIT          = 128u;
+const uint FLAG_STEADY_3D      = 256u;
+
+const float SKY_THRESHOLD = 4000.0;
+
+// Normalized Blender 4.0 / EaryChow AgX Rec.709 Inset & exact inverse Outset matrices
+// (row sums == 1.0 so neutral whites stay 100% tint-free).
+const mat3 AGX_INSET = mat3(
+    0.84236416, 0.04232981, 0.04237768,
+    0.07842290, 0.87850114, 0.07843735,
+    0.07921294, 0.07916906, 0.87918497
+);
+
+const mat3 AGX_OUTSET = mat3(
+     1.19704227, -0.05290407, -0.05297886,
+    -0.09801725,  1.15186052, -0.09803982,
+    -0.09902501, -0.09895645,  1.15101868
+);
+
+const float AGX_MIN_EV = -12.47393;
+const float AGX_MAX_EV =   4.026069;
+const float LDR_EXP_K = 0.62;
+const float LDR_EXP_S = 0.86;
+const float LDR_WHITE_REF = 0.835200;
+
+shared float s_z[12][20];
+shared float s_ao[12][20];
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+float ign_triangular(vec2 px, uint frame) {
+    vec2 p = px + vec2(float(frame & 63u) * 5.588238);
+    float n0 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    float n1 = fract(52.9829189 * fract(dot(p + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+    return (n0 + n1) - 1.0;
+}
+
+// 5x5 depth-aware edge-preserving bilateral filter read from LDS tile cache.
+float filter_ao_bilateral_lds(uvec2 local) {
+    int cx = int(local.x) + 2;
+    int cy = int(local.y) + 2;
+    float z_c = s_z[cy][cx];
+    if (z_c >= SKY_THRESHOLD || z_c <= 1e-4) {
+        return 1.0;
+    }
+
+    float ao_sum = 0.0;
+    float w_sum = 0.0;
+    float inv_sigma_z = 1.0 / max(z_c * 0.015, 0.010);
+    const float w_sp[3] = float[3](1.0, 0.72, 0.34);
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        float wy = w_sp[abs(dy)];
+        int sy = cy + dy;
+        for (int dx = -2; dx <= 2; ++dx) {
+            int sx = cx + dx;
+            float z_q = s_z[sy][sx];
+            if (z_q >= SKY_THRESHOLD) {
+                continue;
+            }
+            float ao_q = s_ao[sy][sx];
+            float dz = (z_q - z_c) * inv_sigma_z;
+            float w = wy * w_sp[abs(dx)] * exp2(-dz * dz * 1.95);
+            ao_sum += ao_q * w;
+            w_sum += w;
+        }
+    }
+    return w_sum > 1e-4 ? clamp(ao_sum / w_sum, 0.0, 1.0) : s_ao[cy][cx];
+}
+
+// Jimenez physically-based multi-bounce AO approximation preserves warm indirect
+// color bounce inside wheel wells, painted crevices, and interiors.
+vec3 multi_bounce_ao(float ao, vec3 albedo) {
+    vec3 a =  2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c =  2.7552 * albedo + 0.6903;
+    return clamp(max(vec3(ao), ((ao * a + b) * ao + c) * ao), vec3(0.0), vec3(1.0));
+}
+
+vec3 agx_default_contrast(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return 15.5 * x4 * x2
+         - 40.14 * x4 * x
+         + 31.96 * x4
+         - 6.868 * x2 * x
+         + 0.4298 * x2
+         + 0.1191 * x
+         - 0.00232;
+}
+
+vec3 apply_agx(vec3 lin, bool src_hdr, bool punchy, float spike) {
+    vec3 c = max(lin, vec3(0.0)) * exp2(pc.exposure);
+
+    // Ratio-preserving LDR->scene expansion with a smooth tanh shoulder above
+    // 0.82 prevents per-channel hyperbolic stretching on bright sunlit surfaces.
+    if (!src_hdr) {
+        vec3 clamped = clamp(c, vec3(0.0), vec3(1.0));
+        float peak = max(clamped.r, max(clamped.g, clamped.b));
+        float m_soft = peak <= 0.82
+            ? peak
+            : (0.82 + 0.18 * tanh((peak - 0.82) / 0.18));
+        float m_exp = (LDR_EXP_K * m_soft) / max(1.0 - LDR_EXP_S * m_soft, 0.12);
+        float scale = (peak > 1e-5) ? (m_exp / peak) : 0.0;
+        c = clamped * scale;
+    }
+
+    float orig_luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    vec3 orig_chroma = c - vec3(orig_luma);
+    float orig_chroma_len = length(orig_chroma);
+
+    // C1-continuous soft highlight shoulder before AGX_INSET keeps steady light
+    // (<= 4.0) identical while preventing per-channel clipping at AGX_MAX_EV
+    // during dark-to-bright eye-adaptation spikes.
+    float knee = 4.0 - 1.6 * spike;
+    float ceil_v = 14.5 - 4.0 * spike;
+    float max_ch = max(c.r, max(c.g, c.b));
+    if (max_ch > knee) {
+        float excess = max_ch - knee;
+        float headroom = ceil_v - knee;
+        float compressed = knee + headroom * (excess / (excess + headroom));
+        float desat_t = clamp(excess / (excess + 5.0), 0.0, 1.0) * (0.30 + 0.35 * spike);
+        c = mix(c, vec3(orig_luma), desat_t) * (compressed / max_ch);
+    }
+
+    vec3 inset = max(AGX_INSET * c, vec3(1e-10));
+    vec3 log_v = clamp(log2(inset), vec3(AGX_MIN_EV), vec3(AGX_MAX_EV));
+    vec3 norm_v = (log_v - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV);
+    vec3 curved = agx_default_contrast(norm_v);
+
+    float power = (punchy ? 1.20 : 1.0) * clamp(pc.contrast, 0.70, 1.50);
+    float base_sat = punchy
+        ? (src_hdr ? 1.22 : 1.28)
+        : (src_hdr ? 1.0 : 1.08);
+    float sat = base_sat + (pc.contrast - 1.0) * 0.30;
+    vec3 out_disp = clamp(AGX_OUTSET * curved, vec3(0.0), vec3(1.0));
+    if (abs(power - 1.0) > 1e-3 || abs(sat - 1.0) > 1e-3 || spike > 1e-3) {
+        float luma = dot(out_disp, vec3(0.2126, 0.7152, 0.0722));
+        float hi_prot = smoothstep(0.74 - 0.14 * spike, 0.98, luma);
+        float eff_power = mix(power, 1.0, hi_prot * (0.65 + 0.25 * spike));
+        float eff_sat = mix(sat, 1.0, hi_prot * (0.80 + 0.20 * spike));
+        eff_sat = mix(eff_sat, 1.0, 0.25 * spike * smoothstep(0.45, 0.85, luma));
+
+        out_disp = pow(max(out_disp, vec3(0.0)), vec3(eff_power));
+        float luma_p = dot(out_disp, vec3(0.2126, 0.7152, 0.0722));
+        out_disp = max(vec3(luma_p) + eff_sat * (out_disp - vec3(luma_p)), vec3(0.0));
+        out_disp = mix(
+            out_disp,
+            vec3(luma_p),
+            smoothstep(0.86 - 0.10 * spike, 1.0, luma) * (0.40 + 0.25 * spike)
+        );
+    }
+
+    vec3 out_lin = pow(clamp(out_disp, vec3(0.0), vec3(1.0)), vec3(2.2));
+    if (!src_hdr) {
+        out_lin = clamp(out_lin / LDR_WHITE_REF, vec3(0.0), vec3(1.0));
+    }
+
+    // During rapid dark-to-bright transitions, anchor bright highlights smoothly
+    // to the original chromaticity ratio so transient overexposure never twists hues.
+    if (spike > 1e-3 && orig_chroma_len > 1e-4) {
+        float out_luma = dot(out_lin, vec3(0.2126, 0.7152, 0.0722));
+        vec3 out_chroma = out_lin - vec3(out_luma);
+        float out_chroma_len = length(out_chroma);
+        if (out_chroma_len > 1e-4) {
+            vec3 hue_locked = max(
+                vec3(out_luma) + (orig_chroma / orig_chroma_len) * out_chroma_len,
+                vec3(0.0)
+            );
+            float lock_t = spike * smoothstep(0.35, 0.90, out_luma) * 0.75;
+            out_lin = mix(out_lin, hue_locked, lock_t);
+        }
+    }
+    return out_lin;
+}
+
+void write_passthrough(ivec2 px, vec4 raw, bool src_srgb_hw, bool src_hdr, bool swap_rb) {
+#ifdef OUT_FP16
+    vec3 pass_lin = (src_srgb_hw || src_hdr) ? raw.rgb : srgb_to_linear(raw.rgb);
+    imageStore(dst_out, px, vec4(pass_lin, raw.a));
+#else
+    vec3 pass_enc = src_srgb_hw ? linear_to_srgb(raw.rgb) : raw.rgb;
+    vec4 encoded = swap_rb ? vec4(pass_enc.bgr, raw.a) : vec4(pass_enc, raw.a);
+    imageStore(dst_out, px, encoded);
+#endif
+}
+
+void main() {
+    uint total_samples = ((pc.size.x + 15u) >> 4u) * ((pc.size.y + 7u) >> 3u) * 4u;
+    uint depth_bins = stats.depth_bins;
+    uint geom_samples = stats.geom_samples;
+    bool steady_3d = (pc.flags & FLAG_STEADY_3D) != 0u;
+    bool flat_or_ui_depth = (geom_samples > 0u
+        && (bitCount(depth_bins) < 3 || geom_samples * 32u < total_samples))
+        || (geom_samples == 0u && !steady_3d);
+
+    bool ao_on = !flat_or_ui_depth
+        && ((pc.flags & FLAG_AO_ENABLED) != 0u)
+        && (pc.ao_intensity > 0.001);
+    if (ao_on) {
+        ivec2 max_px = ivec2(pc.size) - ivec2(1);
+        ivec2 tile_origin = ivec2(gl_WorkGroupID.xy * uvec2(16u, 8u)) - ivec2(2);
+        uint tid = gl_LocalInvocationIndex;
+        for (uint i = tid; i < 240u; i += 128u) {
+            uint ty = i / 20u;
+            uint tx = i - ty * 20u;
+            ivec2 p = clamp(tile_origin + ivec2(int(tx), int(ty)), ivec2(0), max_px);
+            s_z[ty][tx] = texelFetch(view_z_tex, p, 0).r;
+            s_ao[ty][tx] = texelFetch(ao_tex, p, 0).r;
+        }
+        barrier();
+    }
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / max(vec2(pc.size), vec2(1.0));
+    vec4 raw = texture(sampler2D(color_tex, point_clamp), uv);
+
+    bool src_srgb_hw = (pc.flags & FLAG_SRC_SRGB_HW) != 0u;
+    bool src_hdr     = (pc.flags & FLAG_SRC_HDR) != 0u;
+    bool dst_srgb    = (pc.flags & FLAG_DST_SRGB) != 0u;
+    bool swap_rb     = (pc.flags & FLAG_SWAP_RB) != 0u;
+    bool split_on    = (pc.flags & FLAG_SPLIT) != 0u;
+
+    if (flat_or_ui_depth || (split_on && float(px.x) < pc.split_x)) {
+        write_passthrough(px, raw, src_srgb_hw, src_hdr, swap_rb);
+        return;
+    }
+
+    vec3 lin = (src_srgb_hw || src_hdr)
+        ? max(raw.rgb, vec3(0.0))
+        : srgb_to_linear(clamp(raw.rgb, 0.0, 1.0));
+
+    // Sparsely sample pre-tonemap scene luminance for next frame's glare spike
+    // detector (~1,100 samples/frame -> negligible atomic cost, zero CPU sync).
+    if (gl_LocalInvocationID.x == 0u
+        && gl_LocalInvocationID.y == 0u
+        && ((gl_WorkGroupID.x | gl_WorkGroupID.y) & 3u) == 0u)
+    {
+        float sample_luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        uint fixed_luma = uint(clamp(sample_luma * 256.0, 0.0, 4096.0));
+        atomicAdd(stats.luma_sum_fixed, fixed_luma);
+        atomicAdd(stats.luma_tiles, 1u);
+    }
+
+    if (ao_on) {
+        float ao = filter_ao_bilateral_lds(gl_LocalInvocationID.xy);
+        vec3 albedo = clamp(lin, vec3(0.02), vec3(0.95));
+        vec3 ao_rgb = multi_bounce_ao(ao, albedo);
+        float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        float emissive = smoothstep(0.75, 1.85, luma);
+        ao_rgb = mix(ao_rgb, vec3(1.0), emissive * 0.85);
+        lin *= ao_rgb;
+    }
+
+    if ((pc.flags & FLAG_TONEMAP_AGX) != 0u) {
+        bool punchy = (pc.flags & FLAG_TONEMAP_PUNCHY) != 0u;
+        float spike = clamp(stats.spike_factor, 0.0, 1.0);
+        lin = apply_agx(lin, src_hdr, punchy, spike);
+    }
+
+#ifdef OUT_FP16
+    vec3 out_fp = dst_srgb ? linear_to_srgb(clamp(lin, 0.0, 1.0)) : max(lin, vec3(0.0));
+    imageStore(dst_out, px, vec4(out_fp, raw.a));
+#else
+    vec3 out_rgb = dst_srgb ? linear_to_srgb(clamp(lin, 0.0, 1.0)) : clamp(lin, 0.0, 1.0);
+    float dither = ign_triangular(vec2(px), pc.frame_index) * (0.5 / 255.0);
+    out_rgb = clamp(out_rgb + dither, 0.0, 1.0);
+    vec4 encoded = swap_rb ? vec4(out_rgb.bgr, raw.a) : vec4(out_rgb, raw.a);
+    imageStore(dst_out, px, encoded);
+#endif
+}

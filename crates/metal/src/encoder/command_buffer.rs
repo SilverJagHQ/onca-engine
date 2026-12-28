@@ -66,9 +66,12 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             snapshots: Vec::new(),
             surface_writes: Vec::new(),
             framebuffers: Vec::new(),
+            retired_images: Vec::new(),
             secondaries: Vec::new(),
             secondary: false,
             secondary_closed: false,
+            secondary_draws: 0,
+            secondary_depth_draws: 0,
             captures: Vec::new(),
             completion: Arc::new(CommandCompletion::new()),
             recording: true,
@@ -94,6 +97,9 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) 
         for framebuffer in std::mem::take(&mut command.framebuffers) {
             // SAFETY: nothing was submitted, so nothing refers to it.
             unsafe { gpu.device.destroy_framebuffer(framebuffer, None) };
+        }
+        for image in std::mem::take(&mut command.retired_images) {
+            gpu.destroy_image(image);
         }
         for capture in std::mem::take(&mut command.captures) {
             gpu.destroy_buffer(capture.buffer);
@@ -415,13 +421,22 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     }
     // Before the recorder has it, which moves the status on from here.
     handle.completion.set(2); // MTLCommandBufferStatusCommitted
+    let present_id = handle.gpu.reflex().current_present_id();
+    let presents = std::mem::take(&mut handle.presents);
+    if !presents.is_empty() && present_id > 0 {
+        handle
+            .gpu
+            .reflex()
+            .mark(vk::LatencyMarkerNV::SIMULATION_END, present_id);
+    }
     let packet = CommitPacket {
         carried: carry_modified(handle),
         kept: std::mem::take(&mut handle.kept),
         arena: std::mem::take(&mut handle.arena),
         scheduled_handlers: std::mem::take(&mut handle.scheduled_handlers),
         completed_handlers: std::mem::take(&mut handle.completed_handlers),
-        presents: std::mem::take(&mut handle.presents),
+        presents,
+        present_id,
     };
     handle.commit(receiver, packet);
 }
@@ -437,6 +452,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         scheduled_handlers,
         completed_handlers,
         presents,
+        present_id,
     } = packet;
     command.recording = false;
     // An encoder the guest never ended records nothing more.
@@ -497,6 +513,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         staging: arena.staging,
         surface_copies,
         framebuffers: std::mem::take(&mut command.framebuffers),
+        retired_images: std::mem::take(&mut command.retired_images),
         secondaries: std::mem::take(&mut command.secondaries),
         captures: std::mem::take(&mut command.captures),
         completed_handlers,
@@ -551,6 +568,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
     let commit = gpu::Commit {
         batches,
         fence: command.fence,
+        present_id,
         submitted: Box::new(move |serial, result, signal| {
             let object = submission.object.as_id();
             submission.serial = serial;

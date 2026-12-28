@@ -39,6 +39,9 @@ impl Encoder {
             pending_depth_stencil_bridges: Vec::new(),
             capture_targets: Vec::new(),
             capture_pass: None,
+            draw_count: 0,
+            depth_draw_count: 0,
+            scene_pass: None,
             visibility: None,
             render_variant: None,
             variant_stale: true,
@@ -154,6 +157,20 @@ impl Encoder {
                         &[region],
                     )
                 };
+            }
+            let scene_pass = encoder.scene_pass.take();
+            let draw_count = encoder.draw_count;
+            let depth_draw_count = encoder.depth_draw_count;
+            if let Some(info) = scene_pass
+                && crate::scene_post::maybe_apply(
+                    command,
+                    &info,
+                    draw_count,
+                    depth_draw_count,
+                    recorded,
+                )
+            {
+                encoder.writes_elsewhere = true;
             }
             // Captures write buffers.
             encoder.writes_elsewhere |= encoder.capture_pass.is_some();
@@ -597,7 +614,7 @@ impl Encoder {
                         // SAFETY: only a sampler state of this crate's is bound.
                         let sampler = unsafe { object::body::<SamplerState>(bound) };
                         use vk::Handle;
-                        (sampler.sampler.as_raw(), 0, 0)
+                        (sampler.current_handle().as_raw(), 0, 0)
                     }
                 }
                 _ => continue,
@@ -1045,7 +1062,23 @@ impl Encoder {
         let (pipeline, wanted) = self.choose_variant(state, primitive)?;
 
         self.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline);
+        self.draw_count = self.draw_count.saturating_add(1);
+        let depth_active = !self.depth_state.is_null() && {
+            // SAFETY: only a `DepthStencilState` of this crate's is ever bound.
+            let ds =
+                unsafe { object::body_ref::<crate::resource::DepthStencilState>(self.depth_state) };
+            ds.depth_write || crate::resource::compare_op(ds.depth_compare) != vk::CompareOp::ALWAYS
+        };
+        if depth_active {
+            self.depth_draw_count = self.depth_draw_count.saturating_add(1);
+        }
         let command = self.command();
+        if self.sub_encoder {
+            command.secondary_draws = command.secondary_draws.saturating_add(1);
+            if depth_active {
+                command.secondary_depth_draws = command.secondary_depth_draws.saturating_add(1);
+            }
+        }
         let device = &command.gpu.device;
         let vk_command = command.command_buffer;
         self.viewports.record(device, vk_command);

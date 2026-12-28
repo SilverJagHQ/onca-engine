@@ -128,6 +128,7 @@ pub(crate) struct Submission {
     /// Surfaces this work wrote, and the copies of them to publish.
     pub(super) surface_copies: Vec<(Arc<SurfaceImage>, GpuBuffer)>,
     pub(super) framebuffers: Vec<vk::Framebuffer>,
+    pub(super) retired_images: Vec<gpu::GpuImage>,
     /// The parallel render sub-encoders' command buffers this one executed.
     pub(super) secondaries: Vec<gpu::SecondaryContext>,
     pub(super) captures: Vec<crate::capture::Capture>,
@@ -237,6 +238,9 @@ impl Submission {
         for framebuffer in self.framebuffers.drain(..) {
             // SAFETY: the submission finished before this point.
             unsafe { self.gpu.device.destroy_framebuffer(framebuffer, None) };
+        }
+        for image in self.retired_images.drain(..) {
+            self.gpu.destroy_image(image);
         }
         for pool in self.descriptor_pools.drain(..) {
             // The sets allocated from it are no longer in use.

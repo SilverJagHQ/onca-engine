@@ -251,6 +251,7 @@ pub struct Gpu {
     /// sampler which asks for it there is rejected rather than given a
     /// different wrap.
     pub(crate) sampler_mirror_clamp_to_edge: bool,
+    pub(crate) sampler_anisotropy: bool,
     /// robustness2 does not permit a null standalone sampler descriptor.
     /// This neutral sampler keeps an otherwise-null resource table valid.
     pub(crate) null_sampler: vk::Sampler,
@@ -279,6 +280,11 @@ pub struct Gpu {
     host_import: Option<host::HostImport>,
     /// Bytes of host pages imported, for `ROSEMARY_METAL_STATS`.
     host_imported: std::sync::atomic::AtomicU64,
+    reflex: crate::rtx::ReflexController,
+    /// Sample counts that admit `VK_IMAGE_USAGE_SAMPLED_BIT` on 2D depth images.
+    pub(crate) depth_sampled_counts: vk::SampleCountFlags,
+    /// Lazy 3D-only VBAO/XeGTAO + AgX scene post-processor.
+    scene_processor: Mutex<Option<crate::scene_post::SceneProcessor>>,
 }
 
 /// What importing a dma-buf as an image takes.
@@ -867,6 +873,10 @@ impl Gpu {
         if memory_budget {
             enabled.push(ash::ext::memory_budget::NAME.as_ptr());
         }
+        let low_latency2 = presents && timeline_semaphores && has(ash::nv::low_latency2::NAME);
+        if low_latency2 {
+            enabled.push(ash::nv::low_latency2::NAME.as_ptr());
+        }
         // Dynamic rendering and extended dynamic state are core in Vulkan 1.3,
         // but RADV gates its PS epilog cache on the EXT feature bit, which is
         // not promoted even though the commands are. A 1.3 device drawing with
@@ -982,6 +992,7 @@ impl Gpu {
             support,
         });
         let swapchain_api = presents.then(|| ash::khr::swapchain::Device::new(instance, &device));
+        let reflex = crate::rtx::ReflexController::new(instance, &device, low_latency2);
         let metal_objects =
             metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
@@ -1021,6 +1032,18 @@ impl Gpu {
         } else {
             vk::Sampler::null()
         };
+
+        let depth_sampled_counts = unsafe {
+            instance.get_physical_device_image_format_properties(
+                physical,
+                vk::Format::D32_SFLOAT,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageCreateFlags::empty(),
+            )
+        }
+        .map_or(vk::SampleCountFlags::TYPE_1, |props| props.sample_counts);
 
         Ok(Self {
             device,
@@ -1078,6 +1101,7 @@ impl Gpu {
             max_push_descriptors,
             null_descriptors,
             sampler_mirror_clamp_to_edge: mirror_clamp_feature || mirror_clamp_extension,
+            sampler_anisotropy: features.sampler_anisotropy == vk::TRUE,
             max_vertex_attribute_divisor,
             divisor_non_zero_first_instance,
             null_sampler,
@@ -1089,12 +1113,23 @@ impl Gpu {
             dmabuf,
             host_import,
             host_imported: std::sync::atomic::AtomicU64::new(0),
+            reflex,
+            depth_sampled_counts,
+            scene_processor: Mutex::new(None),
             calibration,
         })
     }
 }
 
 impl Gpu {
+    pub(crate) fn reflex(&self) -> &crate::rtx::ReflexController {
+        &self.reflex
+    }
+
+    pub(crate) fn scene_processor(&self) -> &Mutex<Option<crate::scene_post::SceneProcessor>> {
+        &self.scene_processor
+    }
+
     /// The cache every pipeline of this device is made through.
     pub(crate) fn pipeline_cache(&self) -> vk::PipelineCache {
         self.pipeline_cache.handle
