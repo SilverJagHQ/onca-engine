@@ -10,7 +10,13 @@ use crate::gpu;
 
 pub(crate) const DEFAULT_ANISOTROPY: u32 = 16;
 pub(crate) const DEFAULT_LOD_BIAS: f32 = -0.75;
-pub(crate) const DEFAULT_SUPERSAMPLE_SCALE: f32 = 1.0;
+pub(crate) const MIN_RENDER_SCALE: f32 = 0.50;
+pub(crate) const MAX_RENDER_SCALE: f32 = 2.00;
+pub(crate) const DEFAULT_RENDER_SCALE: f32 = 1.0;
+pub(crate) const DEFAULT_UPSCALER_MODE: UpscalerMode = UpscalerMode::Fsr1;
+pub(crate) const DEFAULT_DOWNSAMPLE_MODE: DownsampleMode = DownsampleMode::Lanczos2;
+pub(crate) const DEFAULT_AUTO_SCALE: bool = false;
+pub(crate) const DEFAULT_DRS_TARGET_FPS: u32 = 120;
 pub(crate) const DEFAULT_RCAS_STRENGTH: f32 = 0.35;
 pub(crate) const DEFAULT_POST_AA: bool = false;
 pub(crate) const DEFAULT_SPLIT_POSITION: f32 = 0.5;
@@ -20,11 +26,21 @@ pub(crate) const DEFAULT_GTAO_RADIUS: f32 = 1.8;
 pub(crate) const DEFAULT_TONEMAP_MODE: ToneMapMode = ToneMapMode::AgX;
 pub(crate) const DEFAULT_EXPOSURE: f32 = 0.0;
 pub(crate) const DEFAULT_CONTRAST: f32 = 1.0;
+pub(crate) const DEFAULT_VIBRANCE: f32 = 0.0;
+pub(crate) const DEFAULT_DEBAND_GRAIN: f32 = 0.0;
 pub(crate) const DEFAULT_WINDOW_CORNERS: bool = false;
 
 const MAX_ABS_LOD_BIAS: f32 = 4.0;
 const MAX_ANISOTROPY: u32 = 16;
 const MAX_FPS_LIMIT: u32 = 1000;
+const MIN_DRS_TARGET_FPS: u32 = 30;
+const MAX_DRS_TARGET_FPS: u32 = 360;
+const DRS_MIN_SAMPLES: usize = 30;
+const DRS_DOWN_COOLDOWN: Duration = Duration::from_millis(1500);
+const DRS_UP_COOLDOWN: Duration = Duration::from_millis(3000);
+const DRS_DOWN_BUDGET_RATIO: f32 = 1.08;
+const DRS_UP_BUDGET_RATIO: f32 = 0.85;
+const DRS_STEP: f32 = 0.05;
 const LATENCY_SLEEP_WAIT_TIMEOUT_NS: u64 = 100_000_000;
 const FALLBACK_SPIN_MARGIN: Duration = Duration::from_micros(500);
 const UNAPPLIED_GENERATION: u64 = u64::MAX;
@@ -153,9 +169,296 @@ impl ToneMapMode {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpscalerMode {
+    Fsr1 = 0,
+    Sgsr1 = 1,
+    CatmullRom = 2,
+}
+
+impl UpscalerMode {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Sgsr1,
+            2 => Self::CatmullRom,
+            _ => Self::Fsr1,
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "fsr1" | "fsr" | "easu" => Some(Self::Fsr1),
+            "1" | "sgsr1" | "sgsr" | "gsr" | "snapdragon" => Some(Self::Sgsr1),
+            "2" | "catmull_rom" | "catmull-rom" | "catmull" | "cubic" => Some(Self::CatmullRom),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Fsr1 => "fsr1",
+            Self::Sgsr1 => "sgsr1",
+            Self::CatmullRom => "catmull_rom",
+        }
+    }
+
+    pub(crate) fn short_badge(self) -> &'static str {
+        match self {
+            Self::Fsr1 => "FSR",
+            Self::Sgsr1 => "SGSR",
+            Self::CatmullRom => "CATM",
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DownsampleMode {
+    Lanczos2 = 0,
+    Mitchell = 1,
+}
+
+impl DownsampleMode {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Mitchell,
+            _ => Self::Lanczos2,
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "lanczos2" | "lanczos" => Some(Self::Lanczos2),
+            "1" | "mitchell" | "mitchell_netravali" | "mitchell-netravali" | "soft" => {
+                Some(Self::Mitchell)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Lanczos2 => "lanczos2",
+            Self::Mitchell => "mitchell",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OncaPreset {
+    CinemaSsaa,
+    UltraQuality,
+    BalancedVisuals,
+    CompetitiveLowLatency,
+    FsrQuality,
+    SgsrPerformance,
+    Handheld60,
+    UltraPerformance,
+}
+
+impl OncaPreset {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::CinemaSsaa,
+        Self::UltraQuality,
+        Self::BalancedVisuals,
+        Self::CompetitiveLowLatency,
+        Self::FsrQuality,
+        Self::SgsrPerformance,
+        Self::Handheld60,
+        Self::UltraPerformance,
+    ];
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cinema_ssaa" | "cinema-ssaa" | "cinema" => Some(Self::CinemaSsaa),
+            "ultra_quality" | "ultra-quality" | "rtx_ultra" | "rtx-ultra" | "ultra" => {
+                Some(Self::UltraQuality)
+            }
+            "balanced_visuals" | "balanced-visuals" | "balanced" => Some(Self::BalancedVisuals),
+            "competitive_low_latency"
+            | "competitive-low-latency"
+            | "competitive"
+            | "competitive_165" => Some(Self::CompetitiveLowLatency),
+            "fsr_quality" | "fsr-quality" | "fsr" => Some(Self::FsrQuality),
+            "sgsr_performance" | "sgsr-performance" | "sgsr" | "laptop_igpu" => {
+                Some(Self::SgsrPerformance)
+            }
+            "handheld_60hz" | "handheld-60hz" | "handheld" | "handheld60" => Some(Self::Handheld60),
+            "ultra_performance" | "ultra-performance" | "ultra_perf" => {
+                Some(Self::UltraPerformance)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            Self::CinemaSsaa => "Cinema 2.0x",
+            Self::UltraQuality => "Ultra 1.5x",
+            Self::BalancedVisuals => "Balanced",
+            Self::CompetitiveLowLatency => "Competitive",
+            Self::FsrQuality => "FSR Quality",
+            Self::SgsrPerformance => "SGSR Perf",
+            Self::Handheld60 => "Handheld 60",
+            Self::UltraPerformance => "Ultra Perf",
+        }
+    }
+
+    fn apply_to(self, values: &mut ConfigValues) {
+        values.auto_scale = false;
+        values.vibrance = 0.0;
+        values.deband_grain = 0.0;
+        values.exposure = 0.0;
+        values.contrast = 1.0;
+        match self {
+            Self::CinemaSsaa => {
+                values.render_scale = 2.00;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.upscaler_mode = UpscalerMode::Fsr1;
+                values.rcas_strength = 0.25;
+                values.post_aa = false;
+                values.gtao_enabled = true;
+                values.gtao_intensity = 1.0;
+                values.gtao_radius = 1.8;
+                values.tonemap_mode = ToneMapMode::AgxPunchy;
+                values.anisotropy = 16;
+                values.lod_bias = -0.75;
+                values.reflex_mode = ReflexMode::Boost;
+                values.fps_limit = 0;
+                values.present_mode = PresentModeOverride::Auto;
+            }
+            Self::UltraQuality => {
+                values.render_scale = 1.50;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.upscaler_mode = UpscalerMode::Fsr1;
+                values.rcas_strength = 0.35;
+                values.post_aa = false;
+                values.gtao_enabled = true;
+                values.gtao_intensity = 1.0;
+                values.gtao_radius = 1.8;
+                values.tonemap_mode = ToneMapMode::AgxPunchy;
+                values.anisotropy = 16;
+                values.lod_bias = -0.75;
+                values.reflex_mode = ReflexMode::Boost;
+                values.fps_limit = 0;
+                values.present_mode = PresentModeOverride::Auto;
+            }
+            Self::BalancedVisuals => {
+                values.render_scale = 1.00;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.upscaler_mode = UpscalerMode::Fsr1;
+                values.rcas_strength = 0.35;
+                values.post_aa = true;
+                values.gtao_enabled = true;
+                values.gtao_intensity = 0.95;
+                values.gtao_radius = 1.7;
+                values.tonemap_mode = ToneMapMode::AgX;
+                values.anisotropy = 16;
+                values.lod_bias = -0.50;
+                values.reflex_mode = ReflexMode::On;
+                values.fps_limit = 0;
+                values.present_mode = PresentModeOverride::Auto;
+            }
+            Self::CompetitiveLowLatency => {
+                values.render_scale = 1.00;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.upscaler_mode = UpscalerMode::Fsr1;
+                values.rcas_strength = 0.20;
+                values.post_aa = false;
+                values.gtao_enabled = false;
+                values.gtao_intensity = 1.0;
+                values.gtao_radius = 1.8;
+                values.tonemap_mode = ToneMapMode::Off;
+                values.anisotropy = 16;
+                values.lod_bias = -0.50;
+                values.reflex_mode = ReflexMode::Boost;
+                values.fps_limit = 0;
+                values.present_mode = PresentModeOverride::Immediate;
+            }
+            Self::FsrQuality => {
+                values.render_scale = 0.67;
+                values.upscaler_mode = UpscalerMode::Fsr1;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.rcas_strength = 0.40;
+                values.post_aa = false;
+                values.gtao_enabled = false;
+                values.gtao_intensity = 1.0;
+                values.gtao_radius = 1.8;
+                values.tonemap_mode = ToneMapMode::AgX;
+                values.anisotropy = 8;
+                values.lod_bias = -0.50;
+                values.reflex_mode = ReflexMode::On;
+                values.fps_limit = 0;
+                values.present_mode = PresentModeOverride::Auto;
+            }
+            Self::SgsrPerformance => {
+                values.render_scale = 0.59;
+                values.upscaler_mode = UpscalerMode::Sgsr1;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.rcas_strength = 0.45;
+                values.post_aa = false;
+                values.gtao_enabled = false;
+                values.gtao_intensity = 1.0;
+                values.gtao_radius = 1.8;
+                values.tonemap_mode = ToneMapMode::Off;
+                values.anisotropy = 4;
+                values.lod_bias = -0.50;
+                values.reflex_mode = ReflexMode::On;
+                values.fps_limit = 0;
+                values.present_mode = PresentModeOverride::Auto;
+            }
+            Self::Handheld60 => {
+                values.render_scale = 0.67;
+                values.upscaler_mode = UpscalerMode::Sgsr1;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.rcas_strength = 0.35;
+                values.post_aa = false;
+                values.gtao_enabled = false;
+                values.gtao_intensity = 1.0;
+                values.gtao_radius = 1.8;
+                values.tonemap_mode = ToneMapMode::Off;
+                values.anisotropy = 4;
+                values.lod_bias = -0.35;
+                values.reflex_mode = ReflexMode::On;
+                values.fps_limit = 60;
+                values.present_mode = PresentModeOverride::Fifo;
+            }
+            Self::UltraPerformance => {
+                values.render_scale = 0.50;
+                values.upscaler_mode = UpscalerMode::Sgsr1;
+                values.downsample_mode = DownsampleMode::Lanczos2;
+                values.rcas_strength = 0.55;
+                values.post_aa = false;
+                values.gtao_enabled = false;
+                values.gtao_intensity = 1.0;
+                values.gtao_radius = 1.8;
+                values.tonemap_mode = ToneMapMode::Off;
+                values.anisotropy = 4;
+                values.lod_bias = -0.50;
+                values.reflex_mode = ReflexMode::On;
+                values.fps_limit = 0;
+                values.present_mode = PresentModeOverride::Auto;
+            }
+        }
+    }
+}
+
+fn snap_render_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        (scale.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE) * 100.0).round() / 100.0
+    } else {
+        DEFAULT_RENDER_SCALE
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ConfigValues {
-    supersample_scale: f32,
+    render_scale: f32,
+    upscaler_mode: UpscalerMode,
+    downsample_mode: DownsampleMode,
+    auto_scale: bool,
+    drs_target_fps: u32,
     rcas_strength: f32,
     post_aa: bool,
     gtao_enabled: bool,
@@ -164,6 +467,8 @@ struct ConfigValues {
     tonemap_mode: ToneMapMode,
     exposure: f32,
     contrast: f32,
+    vibrance: f32,
+    deband_grain: f32,
     anisotropy: u32,
     lod_bias: f32,
     reflex_mode: ReflexMode,
@@ -177,7 +482,11 @@ struct ConfigValues {
 impl Default for ConfigValues {
     fn default() -> Self {
         Self {
-            supersample_scale: DEFAULT_SUPERSAMPLE_SCALE,
+            render_scale: DEFAULT_RENDER_SCALE,
+            upscaler_mode: DEFAULT_UPSCALER_MODE,
+            downsample_mode: DEFAULT_DOWNSAMPLE_MODE,
+            auto_scale: DEFAULT_AUTO_SCALE,
+            drs_target_fps: DEFAULT_DRS_TARGET_FPS,
             rcas_strength: DEFAULT_RCAS_STRENGTH,
             post_aa: DEFAULT_POST_AA,
             gtao_enabled: DEFAULT_GTAO_ENABLED,
@@ -186,6 +495,8 @@ impl Default for ConfigValues {
             tonemap_mode: DEFAULT_TONEMAP_MODE,
             exposure: DEFAULT_EXPOSURE,
             contrast: DEFAULT_CONTRAST,
+            vibrance: DEFAULT_VIBRANCE,
+            deband_grain: DEFAULT_DEBAND_GRAIN,
             anisotropy: DEFAULT_ANISOTROPY,
             lod_bias: DEFAULT_LOD_BIAS,
             reflex_mode: ReflexMode::Boost,
@@ -201,7 +512,12 @@ impl Default for ConfigValues {
 pub(crate) struct RtxConfig {
     anisotropy: AtomicU32,
     lod_bias_bits: AtomicU32,
-    supersample_scale_bits: AtomicU32,
+    render_scale_bits: AtomicU32,
+    drs_active_scale_bits: AtomicU32,
+    upscaler_mode: AtomicU8,
+    downsample_mode: AtomicU8,
+    auto_scale: AtomicBool,
+    drs_target_fps: AtomicU32,
     rcas_strength_bits: AtomicU32,
     post_aa: AtomicBool,
     gtao_enabled: AtomicBool,
@@ -210,6 +526,8 @@ pub(crate) struct RtxConfig {
     tonemap_mode: AtomicU8,
     exposure_bits: AtomicU32,
     contrast_bits: AtomicU32,
+    vibrance_bits: AtomicU32,
+    deband_grain_bits: AtomicU32,
     split_compare: AtomicBool,
     split_position_bits: AtomicU32,
     window_corners: AtomicBool,
@@ -231,7 +549,7 @@ impl RtxConfig {
             apply_toml(&mut values, &text);
         }
         apply_env(&mut values);
-        appkit::rtx_bridge::set_supersample_scale(values.supersample_scale);
+        appkit::rtx_bridge::set_supersample_scale(values.render_scale);
         Self::from_values(values)
     }
 
@@ -239,7 +557,12 @@ impl RtxConfig {
         Self {
             anisotropy: AtomicU32::new(values.anisotropy),
             lod_bias_bits: AtomicU32::new(values.lod_bias.to_bits()),
-            supersample_scale_bits: AtomicU32::new(values.supersample_scale.to_bits()),
+            render_scale_bits: AtomicU32::new(values.render_scale.to_bits()),
+            drs_active_scale_bits: AtomicU32::new(values.render_scale.to_bits()),
+            upscaler_mode: AtomicU8::new(values.upscaler_mode as u8),
+            downsample_mode: AtomicU8::new(values.downsample_mode as u8),
+            auto_scale: AtomicBool::new(values.auto_scale),
+            drs_target_fps: AtomicU32::new(values.drs_target_fps),
             rcas_strength_bits: AtomicU32::new(values.rcas_strength.to_bits()),
             post_aa: AtomicBool::new(values.post_aa),
             gtao_enabled: AtomicBool::new(values.gtao_enabled),
@@ -248,6 +571,8 @@ impl RtxConfig {
             tonemap_mode: AtomicU8::new(values.tonemap_mode as u8),
             exposure_bits: AtomicU32::new(values.exposure.to_bits()),
             contrast_bits: AtomicU32::new(values.contrast.to_bits()),
+            vibrance_bits: AtomicU32::new(values.vibrance.to_bits()),
+            deband_grain_bits: AtomicU32::new(values.deband_grain.to_bits()),
             split_compare: AtomicBool::new(values.split_compare),
             split_position_bits: AtomicU32::new(values.split_position.to_bits()),
             window_corners: AtomicBool::new(values.window_corners),
@@ -263,7 +588,11 @@ impl RtxConfig {
 
     fn snapshot(&self) -> ConfigValues {
         ConfigValues {
-            supersample_scale: self.supersample_scale(),
+            render_scale: self.render_scale(),
+            upscaler_mode: self.upscaler_mode(),
+            downsample_mode: self.downsample_mode(),
+            auto_scale: self.auto_scale(),
+            drs_target_fps: self.drs_target_fps(),
             rcas_strength: self.rcas_strength(),
             post_aa: self.post_aa(),
             gtao_enabled: self.gtao_enabled(),
@@ -272,6 +601,8 @@ impl RtxConfig {
             tonemap_mode: self.tonemap_mode(),
             exposure: self.exposure(),
             contrast: self.contrast(),
+            vibrance: self.vibrance(),
+            deband_grain: self.deband_grain(),
             anisotropy: self.anisotropy(),
             lod_bias: self.lod_bias(),
             reflex_mode: self.reflex_mode(),
@@ -281,6 +612,39 @@ impl RtxConfig {
             split_position: self.split_position(),
             window_corners: self.window_corners(),
         }
+    }
+
+    fn apply_values(&self, v: ConfigValues) {
+        self.set_auto_scale(v.auto_scale);
+        self.set_drs_target_fps(v.drs_target_fps);
+        self.set_render_scale(v.render_scale);
+        self.set_upscaler_mode(v.upscaler_mode);
+        self.set_downsample_mode(v.downsample_mode);
+        self.set_rcas_strength(v.rcas_strength);
+        self.set_post_aa(v.post_aa);
+        self.set_gtao_enabled(v.gtao_enabled);
+        self.set_gtao_intensity(v.gtao_intensity);
+        self.set_gtao_radius(v.gtao_radius);
+        self.set_tonemap_mode(v.tonemap_mode);
+        self.set_exposure(v.exposure);
+        self.set_contrast(v.contrast);
+        self.set_vibrance(v.vibrance);
+        self.set_deband_grain(v.deband_grain);
+        self.set_anisotropy(v.anisotropy);
+        self.set_lod_bias(v.lod_bias);
+        self.set_reflex_mode(v.reflex_mode);
+        self.set_fps_limit(v.fps_limit);
+        self.set_present_mode(v.present_mode);
+        self.set_split_compare(v.split_compare);
+        self.set_split_position(v.split_position);
+        self.set_window_corners(v.window_corners);
+    }
+
+    pub(crate) fn apply_preset(&self, preset: OncaPreset) {
+        let mut values = self.snapshot();
+        preset.apply_to(&mut values);
+        self.apply_values(values);
+        self.save();
     }
 
     pub(crate) fn save(&self) {
@@ -313,24 +677,7 @@ impl RtxConfig {
     }
 
     pub(crate) fn reset_defaults(&self) {
-        let d = ConfigValues::default();
-        self.set_supersample_scale(d.supersample_scale);
-        self.set_rcas_strength(d.rcas_strength);
-        self.set_post_aa(d.post_aa);
-        self.set_gtao_enabled(d.gtao_enabled);
-        self.set_gtao_intensity(d.gtao_intensity);
-        self.set_gtao_radius(d.gtao_radius);
-        self.set_tonemap_mode(d.tonemap_mode);
-        self.set_exposure(d.exposure);
-        self.set_contrast(d.contrast);
-        self.set_anisotropy(d.anisotropy);
-        self.set_lod_bias(d.lod_bias);
-        self.set_reflex_mode(d.reflex_mode);
-        self.set_fps_limit(d.fps_limit);
-        self.set_present_mode(d.present_mode);
-        self.set_split_compare(d.split_compare);
-        self.set_split_position(d.split_position);
-        self.set_window_corners(d.window_corners);
+        self.apply_values(ConfigValues::default());
         self.save();
     }
 
@@ -406,9 +753,38 @@ impl RtxConfig {
             .store(clamped.to_bits(), Ordering::Relaxed);
     }
 
+    pub(crate) fn vibrance(&self) -> f32 {
+        f32::from_bits(self.vibrance_bits.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_vibrance(&self, vibrance: f32) {
+        let clamped = if vibrance.is_finite() {
+            vibrance.clamp(-0.5, 1.0)
+        } else {
+            DEFAULT_VIBRANCE
+        };
+        self.vibrance_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn deband_grain(&self) -> f32 {
+        f32::from_bits(self.deband_grain_bits.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_deband_grain(&self, strength: f32) {
+        let clamped = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_DEBAND_GRAIN
+        };
+        self.deband_grain_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
     pub(crate) fn scene_3d_active(&self) -> bool {
         (self.gtao_enabled() && self.gtao_intensity() > 0.001)
             || self.tonemap_mode() != ToneMapMode::Off
+            || self.vibrance().abs() > 0.001
     }
 
     pub(crate) fn anisotropy(&self) -> u32 {
@@ -442,30 +818,107 @@ impl RtxConfig {
         self.sampler_generation.load(Ordering::Acquire)
     }
 
-    pub(crate) fn supersample_scale(&self) -> f32 {
-        f32::from_bits(self.supersample_scale_bits.load(Ordering::Relaxed))
+    pub(crate) fn render_scale(&self) -> f32 {
+        f32::from_bits(self.render_scale_bits.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn set_supersample_scale(&self, scale: f32) {
-        let clamped = if scale.is_finite() {
-            (scale.clamp(1.0, 2.0) * 20.0).round() / 20.0
+    pub(crate) fn active_render_scale(&self) -> f32 {
+        if self.auto_scale() {
+            f32::from_bits(self.drs_active_scale_bits.load(Ordering::Relaxed))
         } else {
-            1.0
-        };
+            self.render_scale()
+        }
+    }
+
+    pub(crate) fn set_render_scale(&self, scale: f32) {
+        let clamped = snap_render_scale(scale);
         let bits = clamped.to_bits();
-        if self.supersample_scale_bits.swap(bits, Ordering::AcqRel) != bits {
+        let prev = self.render_scale_bits.swap(bits, Ordering::AcqRel);
+        let prev_active = self.drs_active_scale_bits.swap(bits, Ordering::AcqRel);
+        if prev != bits || prev_active != bits {
             self.sampler_generation.fetch_add(1, Ordering::Release);
             appkit::rtx_bridge::set_supersample_scale(clamped);
             appkit::rtx_bridge::request_backing_change();
         }
     }
 
+    pub(crate) fn apply_drs_scale(&self, scale: f32) {
+        let ceiling = self.render_scale();
+        let clamped = snap_render_scale(scale.clamp(MIN_RENDER_SCALE, ceiling));
+        let bits = clamped.to_bits();
+        if self.drs_active_scale_bits.swap(bits, Ordering::AcqRel) != bits {
+            self.sampler_generation.fetch_add(1, Ordering::Release);
+            appkit::rtx_bridge::set_supersample_scale(clamped);
+            appkit::rtx_bridge::request_backing_change();
+        }
+    }
+
+    pub(crate) fn upscaler_mode(&self) -> UpscalerMode {
+        UpscalerMode::from_u8(self.upscaler_mode.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_upscaler_mode(&self, mode: UpscalerMode) {
+        self.upscaler_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn downsample_mode(&self) -> DownsampleMode {
+        DownsampleMode::from_u8(self.downsample_mode.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_downsample_mode(&self, mode: DownsampleMode) {
+        self.downsample_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn auto_scale(&self) -> bool {
+        self.auto_scale.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_auto_scale(&self, on: bool) {
+        let was = self.auto_scale.swap(on, Ordering::AcqRel);
+        if was != on && !on {
+            let base = self.render_scale();
+            let bits = base.to_bits();
+            if self.drs_active_scale_bits.swap(bits, Ordering::AcqRel) != bits {
+                self.sampler_generation.fetch_add(1, Ordering::Release);
+                appkit::rtx_bridge::set_supersample_scale(base);
+                appkit::rtx_bridge::request_backing_change();
+            }
+        }
+    }
+
+    pub(crate) fn drs_target_fps(&self) -> u32 {
+        self.drs_target_fps.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_drs_target_fps(&self, fps: u32) {
+        let clamped = fps.clamp(MIN_DRS_TARGET_FPS, MAX_DRS_TARGET_FPS);
+        self.drs_target_fps.store(clamped, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mode_badge(&self) -> String {
+        let scale = self.active_render_scale();
+        if self.auto_scale() {
+            format!("DRS {scale:.2}x")
+        } else if scale < 0.995 {
+            format!("{} {scale:.2}x", self.upscaler_mode().short_badge())
+        } else if scale > 1.005 {
+            format!("SSAA {scale:.2}x")
+        } else {
+            "NATIVE 1.00x".to_owned()
+        }
+    }
+
     pub(crate) fn effective_lod_bias(&self, device_max_bias: f32) -> f32 {
         let base = self.lod_bias();
-        let scale = self.supersample_scale();
-        let combined = if scale > 1.0 && base <= 0.0 {
+        let scale = self.active_render_scale();
+        let combined = if scale > 1.005 && base <= 0.0 {
             let ss_bias = -scale.log2();
             base.min(ss_bias)
+        } else if scale < 0.995 && base < 0.0 {
+            // Clamp negative LOD bias cleanly when upscaling so oblique textures
+            // recover native-equivalent mip sharpness without sub-pixel shimmer.
+            let safe_floor = (scale.log2() - 0.15).max(-1.0);
+            base.max(safe_floor)
         } else {
             base
         };
@@ -593,7 +1046,11 @@ fn config_path() -> Option<PathBuf> {
 
 fn format_toml(values: &ConfigValues) -> String {
     format!(
-        "supersample_scale = {:.2}\n\
+        "render_scale = {:.2}\n\
+         upscaler_mode = \"{}\"\n\
+         downsample_mode = \"{}\"\n\
+         auto_scale = {}\n\
+         drs_target_fps = {}\n\
          rcas_strength = {:.2}\n\
          post_aa = {}\n\
          gtao_enabled = {}\n\
@@ -602,6 +1059,8 @@ fn format_toml(values: &ConfigValues) -> String {
          tonemap_mode = \"{}\"\n\
          exposure = {:.2}\n\
          contrast = {:.2}\n\
+         vibrance = {:.2}\n\
+         deband_grain = {:.2}\n\
          anisotropy = {}\n\
          lod_bias = {:.2}\n\
          reflex_mode = \"{}\"\n\
@@ -610,7 +1069,11 @@ fn format_toml(values: &ConfigValues) -> String {
          split_compare = {}\n\
          split_position = {:.3}\n\
          window_corners = {}\n",
-        values.supersample_scale,
+        values.render_scale,
+        values.upscaler_mode.as_str(),
+        values.downsample_mode.as_str(),
+        values.auto_scale,
+        values.drs_target_fps,
         values.rcas_strength,
         values.post_aa,
         values.gtao_enabled,
@@ -619,6 +1082,8 @@ fn format_toml(values: &ConfigValues) -> String {
         values.tonemap_mode.as_str(),
         values.exposure,
         values.contrast,
+        values.vibrance,
+        values.deband_grain,
         values.anisotropy,
         values.lod_bias,
         values.reflex_mode.as_str(),
@@ -639,11 +1104,31 @@ fn apply_toml(values: &mut ConfigValues, text: &str) {
         let key = key.trim();
         let val = val.trim().trim_matches('"');
         match key {
-            "supersample_scale" => {
+            "render_scale" | "supersample_scale" => {
                 if let Ok(v) = val.parse::<f32>()
                     && v.is_finite()
                 {
-                    values.supersample_scale = (v.clamp(1.0, 2.0) * 20.0).round() / 20.0;
+                    values.render_scale = snap_render_scale(v);
+                }
+            }
+            "upscaler_mode" => {
+                if let Some(m) = UpscalerMode::parse(val) {
+                    values.upscaler_mode = m;
+                }
+            }
+            "downsample_mode" => {
+                if let Some(m) = DownsampleMode::parse(val) {
+                    values.downsample_mode = m;
+                }
+            }
+            "auto_scale" => {
+                if let Some(b) = parse_bool(val) {
+                    values.auto_scale = b;
+                }
+            }
+            "drs_target_fps" => {
+                if let Ok(v) = val.parse::<u32>() {
+                    values.drs_target_fps = v.clamp(MIN_DRS_TARGET_FPS, MAX_DRS_TARGET_FPS);
                 }
             }
             "rcas_strength" => {
@@ -696,6 +1181,20 @@ fn apply_toml(values: &mut ConfigValues, text: &str) {
                     values.contrast = v.clamp(0.8, 1.4);
                 }
             }
+            "vibrance" => {
+                if let Ok(v) = val.parse::<f32>()
+                    && v.is_finite()
+                {
+                    values.vibrance = v.clamp(-0.5, 1.0);
+                }
+            }
+            "deband_grain" => {
+                if let Ok(v) = val.parse::<f32>()
+                    && v.is_finite()
+                {
+                    values.deband_grain = v.clamp(0.0, 1.0);
+                }
+            }
             "anisotropy" => {
                 if let Ok(v) = val.parse::<u32>() {
                     values.anisotropy = v.min(MAX_ANISOTROPY);
@@ -746,11 +1245,41 @@ fn apply_toml(values: &mut ConfigValues, text: &str) {
 }
 
 fn apply_env(values: &mut ConfigValues) {
-    if let Ok(raw) = std::env::var("ROSEMARY_RTX_SCALE")
+    if let Ok(raw) = std::env::var("ONCA_PRESET").or_else(|_| std::env::var("ROSEMARY_RTX_PRESET"))
+        && let Some(preset) = OncaPreset::parse(&raw)
+    {
+        preset.apply_to(values);
+    }
+    if let Ok(raw) =
+        std::env::var("ROSEMARY_RTX_SCALE").or_else(|_| std::env::var("ONCA_RENDER_SCALE"))
         && let Ok(v) = raw.trim().parse::<f32>()
         && v.is_finite()
     {
-        values.supersample_scale = (v.clamp(1.0, 2.0) * 20.0).round() / 20.0;
+        values.render_scale = snap_render_scale(v);
+    }
+    if let Ok(raw) =
+        std::env::var("ROSEMARY_RTX_UPSCALER").or_else(|_| std::env::var("ONCA_UPSCALER"))
+        && let Some(mode) = UpscalerMode::parse(&raw)
+    {
+        values.upscaler_mode = mode;
+    }
+    if let Ok(raw) =
+        std::env::var("ROSEMARY_RTX_DOWNSAMPLER").or_else(|_| std::env::var("ONCA_DOWNSAMPLER"))
+        && let Some(mode) = DownsampleMode::parse(&raw)
+    {
+        values.downsample_mode = mode;
+    }
+    if let Ok(raw) =
+        std::env::var("ROSEMARY_RTX_AUTO_SCALE").or_else(|_| std::env::var("ONCA_AUTO_SCALE"))
+        && let Some(on) = parse_bool(&raw)
+    {
+        values.auto_scale = on;
+    }
+    if let Ok(raw) =
+        std::env::var("ROSEMARY_RTX_DRS_FPS").or_else(|_| std::env::var("ONCA_DRS_FPS"))
+        && let Ok(v) = raw.trim().parse::<u32>()
+    {
+        values.drs_target_fps = v.clamp(MIN_DRS_TARGET_FPS, MAX_DRS_TARGET_FPS);
     }
     if let Ok(raw) = std::env::var("ROSEMARY_RTX_RCAS") {
         let trimmed = raw.trim().to_ascii_lowercase();
@@ -800,6 +1329,20 @@ fn apply_env(values: &mut ConfigValues) {
         && v.is_finite()
     {
         values.contrast = v.clamp(0.8, 1.4);
+    }
+    if let Ok(raw) =
+        std::env::var("ROSEMARY_RTX_VIBRANCE").or_else(|_| std::env::var("ONCA_VIBRANCE"))
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && v.is_finite()
+    {
+        values.vibrance = v.clamp(-0.5, 1.0);
+    }
+    if let Ok(raw) =
+        std::env::var("ROSEMARY_RTX_DEBAND_GRAIN").or_else(|_| std::env::var("ONCA_DEBAND_GRAIN"))
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && v.is_finite()
+    {
+        values.deband_grain = v.clamp(0.0, 1.0);
     }
     if let Ok(raw) = std::env::var("ROSEMARY_RTX_SPLIT")
         && let Some(on) = parse_bool(&raw)
@@ -936,6 +1479,7 @@ pub(crate) struct TelemetrySnapshot {
 
 struct TelemetryState {
     last_present: Option<Instant>,
+    drs_last_change: Option<Instant>,
     samples_ms: [f32; TELEMETRY_HISTORY],
     cursor: usize,
     count: usize,
@@ -949,6 +1493,7 @@ impl Default for TelemetryState {
     fn default() -> Self {
         Self {
             last_present: None,
+            drs_last_change: None,
             samples_ms: [0.0; TELEMETRY_HISTORY],
             cursor: 0,
             count: 0,
@@ -958,6 +1503,42 @@ impl Default for TelemetryState {
             active_present_mode: vk::PresentModeKHR::MAILBOX,
         }
     }
+}
+
+/// Evaluate Dynamic Resolution Scaling with asymmetric cooldowns and a
+/// deadband around target frametime so resolution never pumps frame-to-frame.
+fn step_drs(
+    recent_avg_ms: f32,
+    sample_count: usize,
+    target_fps: u32,
+    ceiling_scale: f32,
+    current_scale: f32,
+    last_change: Option<Instant>,
+    now: Instant,
+) -> Option<f32> {
+    if sample_count < DRS_MIN_SAMPLES || target_fps == 0 || !recent_avg_ms.is_finite() {
+        return None;
+    }
+    let ceiling = snap_render_scale(ceiling_scale).max(MIN_RENDER_SCALE);
+    let current = snap_render_scale(current_scale).clamp(MIN_RENDER_SCALE, ceiling);
+    let target_ms = 1000.0 / target_fps as f32;
+
+    if recent_avg_ms > target_ms * DRS_DOWN_BUDGET_RATIO && current > MIN_RENDER_SCALE + 0.005 {
+        let cooldown_ok =
+            last_change.is_none_or(|prev| now.saturating_duration_since(prev) >= DRS_DOWN_COOLDOWN);
+        if cooldown_ok {
+            return Some(snap_render_scale(
+                (current - DRS_STEP).max(MIN_RENDER_SCALE),
+            ));
+        }
+    } else if recent_avg_ms < target_ms * DRS_UP_BUDGET_RATIO && current + 0.005 < ceiling {
+        let cooldown_ok =
+            last_change.is_none_or(|prev| now.saturating_duration_since(prev) >= DRS_UP_COOLDOWN);
+        if cooldown_ok {
+            return Some(snap_render_scale((current + DRS_STEP).min(ceiling)));
+        }
+    }
+    None
 }
 
 pub(crate) struct FrameTelemetry {
@@ -1004,22 +1585,51 @@ impl FrameTelemetry {
             Ordering::Relaxed,
         );
         let now = Instant::now();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = s.last_present {
-            let dt_ms =
-                (now.saturating_duration_since(prev).as_secs_f32() * 1000.0).clamp(0.1, 250.0);
-            let idx = s.cursor;
-            s.samples_ms[idx] = dt_ms;
-            s.cursor = (idx + 1) % TELEMETRY_HISTORY;
-            if s.count < TELEMETRY_HISTORY {
-                s.count += 1;
+        let mut drs_next: Option<f32> = None;
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = s.last_present {
+                let dt_ms =
+                    (now.saturating_duration_since(prev).as_secs_f32() * 1000.0).clamp(0.1, 250.0);
+                let idx = s.cursor;
+                s.samples_ms[idx] = dt_ms;
+                s.cursor = (idx + 1) % TELEMETRY_HISTORY;
+                if s.count < TELEMETRY_HISTORY {
+                    s.count += 1;
+                }
+            }
+            s.last_present = Some(now);
+            s.src_extent = src_extent;
+            s.dst_extent = dst_extent;
+            s.reflex_supported = reflex_supported;
+            s.active_present_mode = active_present_mode;
+
+            let cfg = config();
+            if cfg.auto_scale() && s.count >= DRS_MIN_SAMPLES {
+                let window = s.count.min(45);
+                let mut sum = 0.0_f32;
+                for i in 1..=window {
+                    let idx = (s.cursor + TELEMETRY_HISTORY - i) % TELEMETRY_HISTORY;
+                    sum += s.samples_ms[idx];
+                }
+                let recent_avg = sum / window as f32;
+                if let Some(next_scale) = step_drs(
+                    recent_avg,
+                    s.count,
+                    cfg.drs_target_fps(),
+                    cfg.render_scale(),
+                    cfg.active_render_scale(),
+                    s.drs_last_change,
+                    now,
+                ) {
+                    s.drs_last_change = Some(now);
+                    drs_next = Some(next_scale);
+                }
             }
         }
-        s.last_present = Some(now);
-        s.src_extent = src_extent;
-        s.dst_extent = dst_extent;
-        s.reflex_supported = reflex_supported;
-        s.active_present_mode = active_present_mode;
+        if let Some(next_scale) = drs_next {
+            config().apply_drs_scale(next_scale);
+        }
     }
 
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {
@@ -1078,7 +1688,7 @@ pub(crate) struct ReflexController {
     present_id: AtomicU64,
     active_swapchain: RwLock<Option<vk::SwapchainKHR>>,
     applied_generation: AtomicU64,
-    fallback_deadline: Mutex<Option<Instant>>,
+    fallback_deadline: Mutex<(Option<Instant>, u32)>,
 }
 
 impl ReflexController {
@@ -1111,7 +1721,7 @@ impl ReflexController {
             present_id: AtomicU64::new(0),
             active_swapchain: RwLock::new(None),
             applied_generation: AtomicU64::new(UNAPPLIED_GENERATION),
-            fallback_deadline: Mutex::new(None),
+            fallback_deadline: Mutex::new((None, 0)),
         }
     }
 
@@ -1255,6 +1865,12 @@ impl ReflexController {
 
         if !paced_by_reflex && fps_limit > 0 {
             pace_frame_fallback(&self.fallback_deadline, fps_limit);
+        } else if fps_limit == 0 {
+            let mut slot = self
+                .fallback_deadline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = (None, 0);
         }
         id
     }
@@ -1281,16 +1897,18 @@ impl ReflexController {
     }
 }
 
-fn pace_frame_fallback(deadline_slot: &Mutex<Option<Instant>>, fps_limit: u32) {
+fn pace_frame_fallback(deadline_slot: &Mutex<(Option<Instant>, u32)>, fps_limit: u32) {
     let interval = Duration::from_secs_f64(1.0 / f64::from(fps_limit));
     let target = {
         let mut slot = deadline_slot.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let next = match *slot {
-            Some(previous) if previous + interval > now => previous + interval,
+            (Some(previous), prev_fps) if prev_fps == fps_limit && previous + interval > now => {
+                previous + interval
+            }
             _ => now + interval,
         };
-        *slot = Some(next);
+        *slot = (Some(next), fps_limit);
         next
     };
     loop {
@@ -1340,12 +1958,31 @@ mod tests {
             PresentModeOverride::Mailbox
         );
         assert_eq!(parse_present_mode(None, None), PresentModeOverride::Auto);
+
+        assert_eq!(UpscalerMode::parse("fsr1"), Some(UpscalerMode::Fsr1));
+        assert_eq!(UpscalerMode::parse("sgsr1"), Some(UpscalerMode::Sgsr1));
+        assert_eq!(
+            UpscalerMode::parse("catmull_rom"),
+            Some(UpscalerMode::CatmullRom)
+        );
+        assert_eq!(
+            DownsampleMode::parse("lanczos2"),
+            Some(DownsampleMode::Lanczos2)
+        );
+        assert_eq!(
+            DownsampleMode::parse("mitchell"),
+            Some(DownsampleMode::Mitchell)
+        );
     }
 
     #[test]
-    fn toml_roundtrips_all_rtx_settings() {
+    fn toml_roundtrips_all_rtx_settings_and_legacy_scale_key() {
         let original = ConfigValues {
-            supersample_scale: 1.5,
+            render_scale: 0.67,
+            upscaler_mode: UpscalerMode::Sgsr1,
+            downsample_mode: DownsampleMode::Mitchell,
+            auto_scale: true,
+            drs_target_fps: 144,
             rcas_strength: 0.6,
             post_aa: true,
             gtao_enabled: true,
@@ -1354,6 +1991,8 @@ mod tests {
             tonemap_mode: ToneMapMode::AgxPunchy,
             exposure: 0.25,
             contrast: 1.15,
+            vibrance: 0.30,
+            deband_grain: 0.20,
             anisotropy: 8,
             lod_bias: -1.0,
             reflex_mode: ReflexMode::On,
@@ -1367,7 +2006,11 @@ mod tests {
         let mut decoded = ConfigValues::default();
         assert!(!decoded.window_corners);
         apply_toml(&mut decoded, &encoded);
-        assert!((decoded.supersample_scale - 1.5).abs() < 1e-4);
+        assert!((decoded.render_scale - 0.67).abs() < 1e-4);
+        assert_eq!(decoded.upscaler_mode, UpscalerMode::Sgsr1);
+        assert_eq!(decoded.downsample_mode, DownsampleMode::Mitchell);
+        assert!(decoded.auto_scale);
+        assert_eq!(decoded.drs_target_fps, 144);
         assert!((decoded.rcas_strength - 0.6).abs() < 1e-4);
         assert!(decoded.post_aa);
         assert!(decoded.gtao_enabled);
@@ -1376,6 +2019,8 @@ mod tests {
         assert_eq!(decoded.tonemap_mode, ToneMapMode::AgxPunchy);
         assert!((decoded.exposure - 0.25).abs() < 1e-4);
         assert!((decoded.contrast - 1.15).abs() < 1e-4);
+        assert!((decoded.vibrance - 0.30).abs() < 1e-4);
+        assert!((decoded.deband_grain - 0.20).abs() < 1e-4);
         assert_eq!(decoded.anisotropy, 8);
         assert!((decoded.lod_bias - (-1.0)).abs() < 1e-4);
         assert_eq!(decoded.reflex_mode, ReflexMode::On);
@@ -1384,10 +2029,15 @@ mod tests {
         assert!(decoded.split_compare);
         assert!((decoded.split_position - 0.42).abs() < 1e-3);
         assert!(decoded.window_corners);
+
+        // Legacy v0.1.0 `supersample_scale` key remains readable.
+        let mut legacy = ConfigValues::default();
+        apply_toml(&mut legacy, "supersample_scale = 1.50\n");
+        assert!((legacy.render_scale - 1.50).abs() < 1e-4);
     }
 
     #[test]
-    fn config_mutators_bump_generations_and_scale_lod_bias() {
+    fn config_mutators_scale_and_clamp_lod_bias_for_ssaa_and_upscaling() {
         let cfg = RtxConfig::from_values(ConfigValues::default());
         let reflex_before = cfg.reflex_generation();
         cfg.set_reflex_mode(ReflexMode::On);
@@ -1413,8 +2063,110 @@ mod tests {
         assert_eq!(cfg.anisotropy(), 8);
         assert_eq!(cfg.sampler_generation(), sampler_before + 1);
 
+        // Supersampling deepens negative bias cleanly.
         cfg.set_lod_bias(-0.5);
-        cfg.set_supersample_scale(2.0);
+        cfg.set_render_scale(2.0);
         assert!((cfg.effective_lod_bias(15.0) - (-1.0)).abs() < 1e-5);
+
+        // Upscaling clamps extreme negative bias to prevent texture aliasing shimmer.
+        cfg.set_lod_bias(-2.0);
+        cfg.set_render_scale(0.67);
+        let eff = cfg.effective_lod_bias(15.0);
+        assert!(eff > -0.78 && eff < -0.68, "unexpected upscaled LOD: {eff}");
+        assert_eq!(cfg.mode_badge(), "FSR 0.67x");
+
+        cfg.set_upscaler_mode(UpscalerMode::Sgsr1);
+        cfg.set_render_scale(0.59);
+        assert_eq!(cfg.mode_badge(), "SGSR 0.59x");
+    }
+
+    #[test]
+    fn all_eight_presets_apply_expected_profiles() {
+        let cfg = RtxConfig::from_values(ConfigValues::default());
+        for preset in OncaPreset::ALL {
+            cfg.apply_preset(preset);
+            assert!(!cfg.auto_scale());
+            assert!(cfg.render_scale() >= MIN_RENDER_SCALE);
+            assert!(cfg.render_scale() <= MAX_RENDER_SCALE);
+        }
+        cfg.apply_preset(OncaPreset::CinemaSsaa);
+        assert!((cfg.render_scale() - 2.00).abs() < 1e-4);
+        assert_eq!(cfg.tonemap_mode(), ToneMapMode::AgxPunchy);
+
+        cfg.apply_preset(OncaPreset::Handheld60);
+        assert!((cfg.render_scale() - 0.67).abs() < 1e-4);
+        assert_eq!(cfg.upscaler_mode(), UpscalerMode::Sgsr1);
+        assert_eq!(cfg.fps_limit(), 60);
+        assert_eq!(cfg.present_mode(), PresentModeOverride::Fifo);
+
+        cfg.apply_preset(OncaPreset::UltraPerformance);
+        assert!((cfg.render_scale() - 0.50).abs() < 1e-4);
+        assert!(!cfg.gtao_enabled());
+        assert_eq!(cfg.tonemap_mode(), ToneMapMode::Off);
+    }
+
+    #[test]
+    fn drs_hysteresis_respects_deadband_cooldowns_and_bounds() {
+        let t0 = Instant::now();
+        // Target 120 FPS = 8.333ms. Within deadband (7.5ms..8.9ms) -> no change.
+        assert_eq!(step_drs(8.4, 40, 120, 1.00, 1.00, None, t0), None);
+        // Insufficient samples -> no change.
+        assert_eq!(step_drs(12.0, 10, 120, 1.00, 1.00, None, t0), None);
+        // Over budget (> 9.0ms) -> steps down by 0.05.
+        assert_eq!(step_drs(10.0, 40, 120, 1.00, 1.00, None, t0), Some(0.95));
+        // Cooldown suppresses immediate second step-down.
+        assert_eq!(
+            step_drs(
+                10.0,
+                40,
+                120,
+                1.00,
+                0.95,
+                Some(t0),
+                t0 + Duration::from_millis(500),
+            ),
+            None
+        );
+        // After 1.5s cooldown -> allows next down-step.
+        assert_eq!(
+            step_drs(
+                10.0,
+                40,
+                120,
+                1.00,
+                0.95,
+                Some(t0),
+                t0 + Duration::from_millis(1600),
+            ),
+            Some(0.90)
+        );
+        // Step up requires < 85% budget (7.08ms) AND 3.0s cooldown.
+        assert_eq!(
+            step_drs(
+                6.0,
+                40,
+                120,
+                1.00,
+                0.90,
+                Some(t0),
+                t0 + Duration::from_millis(2000),
+            ),
+            None
+        );
+        assert_eq!(
+            step_drs(
+                6.0,
+                40,
+                120,
+                1.00,
+                0.90,
+                Some(t0),
+                t0 + Duration::from_millis(3100),
+            ),
+            Some(0.95)
+        );
+        // Never steps below 0.50 or above ceiling.
+        assert_eq!(step_drs(20.0, 40, 120, 1.00, 0.50, None, t0), None);
+        assert_eq!(step_drs(3.0, 40, 120, 1.00, 1.00, None, t0), None);
     }
 }

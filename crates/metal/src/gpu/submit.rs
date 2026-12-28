@@ -183,13 +183,31 @@ impl Gpu {
             return Err("Vulkan logical device is lost".into());
         }
         let reflex_id = self.reflex.submission_present_id(present_id);
-        // Most commits encode no events; skip the grouping below, since this
-        // runs with the queue held and presentation waits on it.
+        // Most commits encode no events; skip the grouping below and avoid heap
+        // allocation on the common <= MERGED_COMMITS path while the queue lock is held.
         if batches.clone().all(Batch::is_plain) {
-            let buffers: Vec<_> = batches.map(|batch| batch.command_buffer).collect();
+            let mut stack_bufs = [vk::CommandBuffer::null(); MERGED_COMMITS];
+            let mut heap_bufs: Vec<vk::CommandBuffer> = Vec::new();
+            let mut count = 0usize;
+            for batch in batches {
+                if count < MERGED_COMMITS {
+                    stack_bufs[count] = batch.command_buffer;
+                } else {
+                    if heap_bufs.is_empty() {
+                        heap_bufs.extend_from_slice(&stack_bufs);
+                    }
+                    heap_bufs.push(batch.command_buffer);
+                }
+                count += 1;
+            }
+            let buffers: &[vk::CommandBuffer] = if heap_bufs.is_empty() {
+                &stack_bufs[..count]
+            } else {
+                &heap_bufs
+            };
             let mut latency_id =
                 vk::LatencySubmissionPresentIdNV::default().present_id(reflex_id.unwrap_or(0));
-            let mut submit = vk::SubmitInfo::default().command_buffers(&buffers);
+            let mut submit = vk::SubmitInfo::default().command_buffers(buffers);
             if let Some(id) = reflex_id {
                 submit = submit.push_next(&mut latency_id);
                 self.reflex
@@ -405,14 +423,31 @@ impl Gpu {
         }
         let reflex_id = self.reflex.submission_present_id(present_id);
         let buffers = [command_buffer];
-        let wait_semaphores = wait.iter().map(|(s, _)| *s).collect::<Vec<_>>();
-        let wait_stages = wait.iter().map(|(_, stage)| *stage).collect::<Vec<_>>();
+        let mut wait_sem_stack = [vk::Semaphore::null(); 4];
+        let mut wait_stage_stack = [vk::PipelineStageFlags::empty(); 4];
+        let mut wait_sem_heap: Vec<vk::Semaphore> = Vec::new();
+        let mut wait_stage_heap: Vec<vk::PipelineStageFlags> = Vec::new();
+        let (wait_semaphores, wait_stages): (&[vk::Semaphore], &[vk::PipelineStageFlags]) =
+            if wait.len() <= 4 {
+                for (i, &(sem, stage)) in wait.iter().enumerate() {
+                    wait_sem_stack[i] = sem;
+                    wait_stage_stack[i] = stage;
+                }
+                (
+                    &wait_sem_stack[..wait.len()],
+                    &wait_stage_stack[..wait.len()],
+                )
+            } else {
+                wait_sem_heap.extend(wait.iter().map(|(s, _)| *s));
+                wait_stage_heap.extend(wait.iter().map(|(_, stage)| *stage));
+                (&wait_sem_heap, &wait_stage_heap)
+            };
         let mut latency_id =
             vk::LatencySubmissionPresentIdNV::default().present_id(reflex_id.unwrap_or(0));
         let mut submit = vk::SubmitInfo::default()
             .command_buffers(&buffers)
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
+            .wait_semaphores(wait_semaphores)
+            .wait_dst_stage_mask(wait_stages)
             .signal_semaphores(signal);
         if reflex_id.is_some() {
             submit = submit.push_next(&mut latency_id);

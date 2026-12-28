@@ -31,7 +31,8 @@ layout(push_constant) uniform DepthPrefilterPush {
     uint pad2;
 } pc;
 
-const uint FLAG_REVERSE_Z = 1u;
+const uint FLAG_REVERSE_Z  = 1u;
+const uint FLAG_STATS_ONLY = 2u;
 const float SKY_Z = 100000.0;
 const float SKY_THRESHOLD = 4000.0;
 
@@ -88,6 +89,33 @@ void main() {
         }
         stats.luma_sum_fixed = 0u;
         stats.luma_tiles = 0u;
+    }
+
+    // When VBAO is disabled (AgX / Vibrance only), skip full/half R32F depth
+    // writes and only probe the 4 depth-distribution samples per workgroup.
+    if ((pc.flags & FLAG_STATS_ONLY) != 0u) {
+        if (local.x == 0u && local.y == 0u) {
+            ivec2 base = ivec2(gl_WorkGroupID.xy * uvec2(16u, 8u));
+            ivec2 max_px = ivec2(pc.size) - ivec2(1);
+            const ivec2 offs[4] = ivec2[4](
+                ivec2(2, 1), ivec2(13, 1), ivec2(2, 6), ivec2(13, 6)
+            );
+            uint mask = 0u;
+            uint geom = 0u;
+            for (int i = 0; i < 4; ++i) {
+                ivec2 p = clamp(base + offs[i], ivec2(0), max_px);
+                float z = linearize_depth(texelFetch(depth_tex, p, 0).r);
+                if (z > 1e-3 && z < SKY_THRESHOLD) {
+                    mask |= depth_bucket_bit(z);
+                    geom += 1u;
+                }
+            }
+            if (geom > 0u) {
+                atomicOr(stats.depth_bins, mask);
+                atomicAdd(stats.geom_samples, geom);
+            }
+        }
+        return;
     }
 
     float raw_d = texelFetch(depth_tex, clamped, 0).r;

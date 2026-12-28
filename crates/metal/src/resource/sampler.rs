@@ -11,11 +11,31 @@ pub(crate) struct SamplerState {
     pub sampler: vk::Sampler,
     active_sampler: AtomicU64,
     rtx_generation: AtomicU64,
+    applied_rtx_key: AtomicU64,
     retired_samplers: Mutex<Vec<vk::Sampler>>,
     descriptor: SamplerDescriptor,
     /// This sampler with other LOD clamps, by the clamps' bits: what the
     /// `lodMinClamp:lodMaxClamp:` setters bound it with, each owned.
     clamped: Mutex<Vec<([u32; 2], usize)>>,
+}
+
+fn rtx_sampler_key(gpu: &Gpu, descriptor: &SamplerDescriptor) -> u64 {
+    let device_max_af = gpu.limits.max_sampler_anisotropy.max(1.0);
+    let cfg = crate::rtx::config();
+    let forced_af = cfg.anisotropy();
+    let af = if gpu.sampler_anisotropy && forced_af >= 2 {
+        (descriptor.max_anisotropy.max(u64::from(forced_af)) as f32).min(device_max_af)
+    } else {
+        (descriptor.max_anisotropy.clamp(1, 16) as f32).min(device_max_af)
+    };
+    let bias = cfg.effective_lod_bias(gpu.limits.max_sampler_lod_bias);
+    let trilinear_upgrade = u64::from(
+        forced_af >= 2
+            && descriptor.min_filter == 1
+            && descriptor.mag_filter == 1
+            && descriptor.mip_filter == 1,
+    );
+    (u64::from(af.to_bits()) << 32) ^ (u64::from(bias.to_bits()) ^ (trilinear_upgrade << 63))
 }
 
 impl SamplerState {
@@ -31,11 +51,21 @@ impl SamplerState {
             self.rtx_generation.store(current_gen, Ordering::Relaxed);
             return vk::Sampler::from_raw(self.active_sampler.load(Ordering::Relaxed));
         }
+        let desired_key = rtx_sampler_key(self.gpu, &self.descriptor);
+        if self.applied_rtx_key.load(Ordering::Relaxed) == desired_key {
+            self.rtx_generation.store(current_gen, Ordering::Relaxed);
+            return vk::Sampler::from_raw(self.active_sampler.load(Ordering::Relaxed));
+        }
         let mut retired = self
             .retired_samplers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if self.rtx_generation.load(Ordering::Acquire) == current_gen {
+            return vk::Sampler::from_raw(self.active_sampler.load(Ordering::Acquire));
+        }
+        let desired_key = rtx_sampler_key(self.gpu, &self.descriptor);
+        if self.applied_rtx_key.load(Ordering::Acquire) == desired_key {
+            self.rtx_generation.store(current_gen, Ordering::Release);
             return vk::Sampler::from_raw(self.active_sampler.load(Ordering::Acquire));
         }
         if let Some(fresh) = create(self.gpu, &self.descriptor) {
@@ -44,6 +74,7 @@ impl SamplerState {
             if old != vk::Sampler::null() {
                 retired.push(old);
             }
+            self.applied_rtx_key.store(desired_key, Ordering::Release);
             self.rtx_generation.store(current_gen, Ordering::Release);
             fresh
         } else {
@@ -135,6 +166,7 @@ pub(crate) fn compare_op(metal: u64) -> vk::CompareOp {
 
 pub(crate) fn new_sampler(gpu: &'static Gpu, descriptor: &SamplerDescriptor) -> Id {
     let rtx_gen = crate::rtx::config().sampler_generation();
+    let applied_key = rtx_sampler_key(gpu, descriptor);
     match create(gpu, descriptor) {
         Some(sampler) => object::make(
             c"RosemaryMTLSamplerState",
@@ -143,6 +175,7 @@ pub(crate) fn new_sampler(gpu: &'static Gpu, descriptor: &SamplerDescriptor) -> 
                 sampler,
                 active_sampler: AtomicU64::new(sampler.as_raw()),
                 rtx_generation: AtomicU64::new(rtx_gen),
+                applied_rtx_key: AtomicU64::new(applied_key),
                 retired_samplers: Mutex::default(),
                 argument: Default::default(),
                 descriptor: *descriptor,

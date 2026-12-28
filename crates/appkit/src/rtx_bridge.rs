@@ -37,7 +37,7 @@ static OVERLAY_HANDLER: RwLock<Option<OverlayHandler>> = RwLock::new(None);
 pub fn supersample_scale() -> f64 {
     let scale = f32::from_bits(SUPERSAMPLE_SCALE.load(Ordering::Relaxed));
     if scale.is_finite() {
-        f64::from(scale.clamp(1.0, 2.0))
+        f64::from(scale.clamp(0.5, 2.0))
     } else {
         1.0
     }
@@ -45,7 +45,7 @@ pub fn supersample_scale() -> f64 {
 
 pub fn set_supersample_scale(scale: f32) {
     let clamped = if scale.is_finite() {
-        scale.clamp(1.0, 2.0)
+        scale.clamp(0.5, 2.0)
     } else {
         1.0
     };

@@ -18,6 +18,7 @@ const COMBINE_RGBA8_SPV: &[u8] = include_bytes!("shaders/scene_combine_rgba8.spv
 const COMBINE_FP16_SPV: &[u8] = include_bytes!("shaders/scene_combine_fp16.spv");
 
 const FLAG_DEPTH_REVERSE_Z: u32 = 1;
+const FLAG_DEPTH_STATS_ONLY: u32 = 2;
 const FLAG_GTAO_SPLIT: u32 = 1;
 
 const FLAG_COMBINE_AO: u32 = 1;
@@ -29,6 +30,7 @@ const FLAG_COMBINE_DST_SRGB: u32 = 32;
 const FLAG_COMBINE_SWAP_RB: u32 = 64;
 const FLAG_COMBINE_SPLIT: u32 = 128;
 const FLAG_COMBINE_STEADY_3D: u32 = 256;
+const FLAG_COMBINE_VIBRANCE: u32 = 512;
 
 const MIN_3D_SCENE_DRAWS: u32 = 8;
 const MIN_3D_DEPTH_DRAWS: u32 = 4;
@@ -77,6 +79,10 @@ struct CombinePush {
     split_x: f32,
     flags: u32,
     frame_index: u32,
+    vibrance: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,7 +186,7 @@ pub(crate) fn classify_scene_pass(
     if gpu::is_integer(info.color_format) {
         return Err("skip: integer color format");
     }
-    if info.width < 640 || info.height < 360 {
+    if info.width < 480 || info.height < 270 {
         return Err("skip: below minimum 3D viewport dimensions");
     }
     let (dst_w, dst_h) = dst_extent;
@@ -189,7 +195,9 @@ pub(crate) fn classify_scene_pass(
         if info.width == info.height && dst_ar > 1.15 {
             return Err("skip: square probe on non-square display");
         }
-        if info.width < (dst_w * 3) / 5 || info.height < (dst_h * 3) / 5 {
+        // Allow down to 0.50x spatial upscaling (45% floor) while rejecting
+        // small ViewportFrames and avatar thumbnails.
+        if info.width < (dst_w * 45) / 100 || info.height < (dst_h * 45) / 100 {
             return Err("skip: smaller than primary viewport");
         }
         let src_ar = info.width as f32 / info.height as f32;
@@ -269,6 +277,7 @@ pub(crate) struct SceneProcessor {
     gpu: &'static Gpu,
     point_sampler: vk::Sampler,
     stats_buf: GpuBuffer,
+    dummy_r32f: GpuImage,
     depth_set_layout: vk::DescriptorSetLayout,
     depth_layout: vk::PipelineLayout,
     depth_pipeline: vk::Pipeline,
@@ -311,6 +320,21 @@ impl SceneProcessor {
 
         let stats_buf = gpu.create_private_buffer(SCENE_STATS_BYTES, Fill::Zero)?;
         let stats_buf = gpu::Guard::new(stats_buf, |buf| gpu.destroy_buffer(buf));
+        let dummy_r32f = gpu.create_image(&ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::R32_SFLOAT,
+            width: 1,
+            height: 1,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: gpu::USAGE_SHADER_WRITE | gpu::USAGE_SHADER_READ,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        })?;
+        let dummy_r32f = gpu::Guard::new(dummy_r32f, |img| gpu.destroy_image(img));
 
         let depth_set_layout = gpu.descriptor_set_layout(
             &[
@@ -420,6 +444,7 @@ impl SceneProcessor {
             gpu,
             point_sampler: point_sampler.take(),
             stats_buf: stats_buf.take(),
+            dummy_r32f: dummy_r32f.take(),
             depth_set_layout,
             depth_layout: depth_layout.take(),
             depth_pipeline: depth_pipeline.take(),
@@ -506,7 +531,9 @@ impl SceneProcessor {
         let cfg = crate::rtx::config();
         let ao_enabled = cfg.gtao_enabled() && cfg.gtao_intensity() > 0.001;
         let tonemap_mode = cfg.tonemap_mode();
-        if !ao_enabled && tonemap_mode == ToneMapMode::Off {
+        let vibrance = cfg.vibrance();
+        let vibrance_on = vibrance.abs() > 0.001;
+        if !ao_enabled && tonemap_mode == ToneMapMode::Off && !vibrance_on {
             return Ok(false);
         }
 
@@ -546,25 +573,26 @@ impl SceneProcessor {
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
         );
 
-        // Always run depth prefilter to feed the GPU flat/UI-plane depth guard
-        // and temporal luminance spike tracker (GTAO still runs only if AO is on).
-        Self::ensure_image(
-            self.gpu,
-            &mut self.view_z,
-            &mut command.retired_images,
-            w,
-            h,
-            vk::Format::R32_SFLOAT,
-        )?;
-        Self::ensure_image(
-            self.gpu,
-            &mut self.view_z_half,
-            &mut command.retired_images,
-            half_w,
-            half_h,
-            vk::Format::R32_SFLOAT,
-        )?;
+        // Allocate full/half view_z and ao_raw only when VBAO is active; when
+        // AO is off (AgX/Vibrance only), depth prefilter runs in STATS_ONLY
+        // mode with zero R32F image writes or full-screen depth buffer VRAM.
         if ao_enabled {
+            Self::ensure_image(
+                self.gpu,
+                &mut self.view_z,
+                &mut command.retired_images,
+                w,
+                h,
+                vk::Format::R32_SFLOAT,
+            )?;
+            Self::ensure_image(
+                self.gpu,
+                &mut self.view_z_half,
+                &mut command.retired_images,
+                half_w,
+                half_h,
+                vk::Format::R32_SFLOAT,
+            )?;
             Self::ensure_image(
                 self.gpu,
                 &mut self.ao_raw,
@@ -607,8 +635,18 @@ impl SceneProcessor {
         let Some(depth_set) = command.allocate_set(self.depth_set_layout) else {
             return Ok(false);
         };
-        let view_z = self.view_z.as_ref().expect("view_z target");
-        let view_z_half = self.view_z_half.as_ref().expect("view_z_half target");
+        let (vz_image, vz_view, vz_half_image, vz_half_view) = if ao_enabled {
+            let vz = self.view_z.as_ref().expect("view_z target");
+            let vzh = self.view_z_half.as_ref().expect("view_z_half target");
+            (vz.image, vz.view, vzh.image, vzh.view)
+        } else {
+            (
+                self.dummy_r32f.image,
+                self.dummy_r32f.view,
+                self.dummy_r32f.image,
+                self.dummy_r32f.view,
+            )
+        };
         let stats_info = [vk::DescriptorBufferInfo::default()
             .buffer(self.stats_buf.buffer)
             .offset(0)
@@ -617,10 +655,10 @@ impl SceneProcessor {
             .image_view(info.depth_view)
             .image_layout(vk::ImageLayout::GENERAL)];
         let vz_info = [vk::DescriptorImageInfo::default()
-            .image_view(view_z.view)
+            .image_view(vz_view)
             .image_layout(vk::ImageLayout::GENERAL)];
         let vz_half_info = [vk::DescriptorImageInfo::default()
-            .image_view(view_z_half.view)
+            .image_view(vz_half_view)
             .image_layout(vk::ImageLayout::GENERAL)];
         let depth_writes = [
             vk::WriteDescriptorSet::default()
@@ -649,7 +687,12 @@ impl SceneProcessor {
             size: [w, h],
             near_plane: DEFAULT_NEAR_PLANE,
             far_plane: DEFAULT_FAR_PLANE,
-            flags: if reverse_z { FLAG_DEPTH_REVERSE_Z } else { 0 },
+            flags: (if reverse_z { FLAG_DEPTH_REVERSE_Z } else { 0 })
+                | (if !ao_enabled {
+                    FLAG_DEPTH_STATS_ONLY
+                } else {
+                    0
+                }),
             pad0: 0,
             pad1: 0,
             pad2: 0,
@@ -691,33 +734,49 @@ impl SceneProcessor {
                 vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
             );
 
-            barriers(
-                device,
-                cb,
-                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                &[
-                    (
+            if ao_enabled {
+                barriers(
+                    device,
+                    cb,
+                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    &[
+                        (
+                            info.depth_image,
+                            depth_aspect,
+                            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                                | vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        ),
+                        (
+                            vz_image,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::AccessFlags::empty(),
+                            vk::AccessFlags::SHADER_WRITE,
+                        ),
+                        (
+                            vz_half_image,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::AccessFlags::empty(),
+                            vk::AccessFlags::SHADER_WRITE,
+                        ),
+                    ],
+                );
+            } else {
+                barriers(
+                    device,
+                    cb,
+                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    &[(
                         info.depth_image,
                         depth_aspect,
                         vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
                             | vk::AccessFlags::TRANSFER_WRITE,
                         vk::AccessFlags::SHADER_READ,
-                    ),
-                    (
-                        view_z.image,
-                        vk::ImageAspectFlags::COLOR,
-                        vk::AccessFlags::empty(),
-                        vk::AccessFlags::SHADER_WRITE,
-                    ),
-                    (
-                        view_z_half.image,
-                        vk::ImageAspectFlags::COLOR,
-                        vk::AccessFlags::empty(),
-                        vk::AccessFlags::SHADER_WRITE,
-                    ),
-                ],
-            );
+                    )],
+                );
+            }
             device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, depth_pipe);
             device.cmd_bind_descriptor_sets(
                 cb,
@@ -933,6 +992,9 @@ impl SceneProcessor {
         if steady_3d {
             combine_flags |= FLAG_COMBINE_STEADY_3D;
         }
+        if vibrance_on {
+            combine_flags |= FLAG_COMBINE_VIBRANCE;
+        }
 
         let combine_push = CombinePush {
             size: [w, h],
@@ -942,6 +1004,10 @@ impl SceneProcessor {
             split_x,
             flags: combine_flags,
             frame_index: self.frame_counter,
+            vibrance,
+            pad0: 0.0,
+            pad1: 0.0,
+            pad2: 0.0,
         };
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let combine_pipe = if use_fp16_out {
@@ -1359,7 +1425,9 @@ mod tests {
     #[test]
     fn classifies_primary_3d_scene_and_rejects_probes_ui_and_thumbnails() {
         let swapchain = (1920, 1080);
-        // Native 16:9 / 16:10 and supersampled 1.5x / 2.0x viewports match cleanly.
+        // Native 16:9 / 16:10, upscaled 0.50x / 0.67x, and supersampled 1.5x / 2.0x match cleanly.
+        assert!(classify_scene_pass(&sample_info(960, 540), 48, 36, swapchain).is_ok());
+        assert!(classify_scene_pass(&sample_info(1286, 724), 48, 36, swapchain).is_ok());
         assert!(classify_scene_pass(&sample_info(1920, 1080), 48, 36, swapchain).is_ok());
         assert!(classify_scene_pass(&sample_info(2880, 1620), 64, 48, swapchain).is_ok());
         assert!(classify_scene_pass(&sample_info(3840, 2160), 120, 90, swapchain).is_ok());

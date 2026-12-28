@@ -3,6 +3,7 @@ use ash::vk;
 use super::FRAMES_IN_FLIGHT;
 use super::ui_overlay::{self, PANEL_CORNER_RADIUS, PANEL_H, PANEL_W};
 use crate::gpu::{self, Gpu, GpuBuffer, GpuImage, ImageDescription};
+use crate::rtx::{DownsampleMode, UpscalerMode};
 
 const GROUP_X: u32 = 16;
 const GROUP_Y: u32 = 8;
@@ -12,10 +13,17 @@ const RCAS_SPV: &[u8] = include_bytes!("shaders/post_rcas.spv");
 const OVERLAY_SPV: &[u8] = include_bytes!("shaders/post_overlay.spv");
 
 const FLAG_RESOLVE_SRC_SRGB_HW: u32 = 1;
-const FLAG_RESOLVE_LANCZOS2: u32 = 2;
-const FLAG_RESOLVE_FXAA: u32 = 4;
 const FLAG_RESOLVE_SPLIT: u32 = 8;
 const FLAG_RESOLVE_PRESERVE_ALPHA: u32 = 16;
+
+const RESOLVE_MODE_SHIFT: u32 = 5;
+const RESOLVE_MODE_PASSTHROUGH: u32 = 0;
+const RESOLVE_MODE_LANCZOS2: u32 = 1;
+const RESOLVE_MODE_MITCHELL: u32 = 2;
+const RESOLVE_MODE_FXAA: u32 = 3;
+const RESOLVE_MODE_FSR1: u32 = 4;
+const RESOLVE_MODE_SGSR1: u32 = 5;
+const RESOLVE_MODE_CATMULL_ROM: u32 = 6;
 
 const FLAG_RCAS_SPLIT: u32 = 1;
 const FLAG_RCAS_SWAP_RB: u32 = 2;
@@ -46,7 +54,7 @@ struct RcasPush {
     split_x: f32,
     flags: u32,
     frame_index: u32,
-    pad0: f32,
+    deband_grain: f32,
     pad1: f32,
 }
 
@@ -91,6 +99,9 @@ pub(super) struct PostProcessor {
     resolve_sets: Vec<vk::DescriptorSet>,
     rcas_sets: Vec<vk::DescriptorSet>,
     overlay_sets: Vec<vk::DescriptorSet>,
+    resolve_bound: Vec<(vk::ImageView, vk::ImageView)>,
+    rcas_bound: Vec<(vk::ImageView, vk::ImageView)>,
+    overlay_bound: Vec<(vk::ImageView, vk::ImageView, vk::ImageView)>,
     linear_fp16: Option<GpuImage>,
     output_a: Option<GpuImage>,
     output_b: Option<GpuImage>,
@@ -233,6 +244,16 @@ impl PostProcessor {
             resolve_sets,
             rcas_sets,
             overlay_sets,
+            resolve_bound: vec![(vk::ImageView::null(), vk::ImageView::null()); FRAMES_IN_FLIGHT],
+            rcas_bound: vec![(vk::ImageView::null(), vk::ImageView::null()); FRAMES_IN_FLIGHT],
+            overlay_bound: vec![
+                (
+                    vk::ImageView::null(),
+                    vk::ImageView::null(),
+                    vk::ImageView::null(),
+                );
+                FRAMES_IN_FLIGHT
+            ],
             linear_fp16: None,
             output_a: None,
             output_b: None,
@@ -253,15 +274,28 @@ impl PostProcessor {
         if let Some(img) = self.output_b.take() {
             self.gpu.destroy_image(img);
         }
+        self.resolve_bound
+            .fill((vk::ImageView::null(), vk::ImageView::null()));
+        self.rcas_bound
+            .fill((vk::ImageView::null(), vk::ImageView::null()));
+        self.overlay_bound.fill((
+            vk::ImageView::null(),
+            vk::ImageView::null(),
+            vk::ImageView::null(),
+        ));
     }
 
     pub(super) fn should_run(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (bool, bool) {
         let cfg = crate::rtx::config();
         let overlay = ui_overlay::is_visible_or_open();
-        let supersampled = src_w as f32 > dst_w as f32 * 1.01 || src_h as f32 > dst_h as f32 * 1.01;
-        let post = supersampled
+        let upscaled = (src_w as f32) < dst_w as f32 * 0.99 || (src_h as f32) < dst_h as f32 * 0.99;
+        let supersampled =
+            (src_w as f32) > dst_w as f32 * 1.01 || (src_h as f32) > dst_h as f32 * 1.01;
+        let post = upscaled
+            || supersampled
             || cfg.rcas_strength() > 0.001
-            || (cfg.post_aa() && !supersampled)
+            || cfg.deband_grain() > 0.001
+            || (cfg.post_aa() && !upscaled && !supersampled)
             || cfg.split_compare()
             || overlay;
         (post, overlay)
@@ -396,12 +430,22 @@ impl PostProcessor {
                 .is_some_and(|img| img.width >= dst_w && img.height >= dst_h)
             && self.ui_image.is_some()
             && self.ui_staging.len() == FRAMES_IN_FLIGHT;
-        let supersampled = src_w as f32 > dst_w as f32 * 1.01 || src_h as f32 > dst_h as f32 * 1.01;
+        let upscaled = (src_w as f32) < dst_w as f32 * 0.99 || (src_h as f32) < dst_h as f32 * 0.99;
+        let supersampled =
+            (src_w as f32) > dst_w as f32 * 1.01 || (src_h as f32) > dst_h as f32 * 1.01;
         let rcas_strength = cfg.rcas_strength();
-        let post_aa = cfg.post_aa() && !supersampled;
+        let deband_grain = cfg.deband_grain();
+        let post_aa = cfg.post_aa() && !upscaled && !supersampled;
         let split_on = cfg.split_compare();
 
-        if !supersampled && rcas_strength <= 0.001 && !post_aa && !split_on && !overlay_active {
+        if !upscaled
+            && !supersampled
+            && rcas_strength <= 0.001
+            && deband_grain <= 0.001
+            && !post_aa
+            && !split_on
+            && !overlay_active
+        {
             return Ok(None);
         }
 
@@ -429,14 +473,25 @@ impl PostProcessor {
             );
 
         let split_x = cfg.split_position() * dst_w as f32;
-        let mut resolve_flags = 0u32;
+        let resolve_mode = if upscaled {
+            match cfg.upscaler_mode() {
+                UpscalerMode::Fsr1 => RESOLVE_MODE_FSR1,
+                UpscalerMode::Sgsr1 => RESOLVE_MODE_SGSR1,
+                UpscalerMode::CatmullRom => RESOLVE_MODE_CATMULL_ROM,
+            }
+        } else if supersampled {
+            match cfg.downsample_mode() {
+                DownsampleMode::Lanczos2 => RESOLVE_MODE_LANCZOS2,
+                DownsampleMode::Mitchell => RESOLVE_MODE_MITCHELL,
+            }
+        } else if post_aa {
+            RESOLVE_MODE_FXAA
+        } else {
+            RESOLVE_MODE_PASSTHROUGH
+        };
+        let mut resolve_flags = resolve_mode << RESOLVE_MODE_SHIFT;
         if gpu::is_srgb(src_format) {
             resolve_flags |= FLAG_RESOLVE_SRC_SRGB_HW;
-        }
-        if supersampled {
-            resolve_flags |= FLAG_RESOLVE_LANCZOS2;
-        } else if post_aa {
-            resolve_flags |= FLAG_RESOLVE_FXAA;
         }
         if split_on {
             resolve_flags |= FLAG_RESOLVE_SPLIT;
@@ -445,48 +500,62 @@ impl PostProcessor {
             resolve_flags |= FLAG_RESOLVE_PRESERVE_ALPHA;
         }
 
-        let resolve_set = self.resolve_sets[slot % self.resolve_sets.len()];
-        let src_info = [vk::DescriptorImageInfo::default()
-            .sampler(self.sampler)
-            .image_view(src_view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let linear_info = [vk::DescriptorImageInfo::default()
-            .image_view(linear.view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let resolve_writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(resolve_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&src_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(resolve_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&linear_info),
-        ];
+        let slot_idx = slot % self.resolve_sets.len();
+        let resolve_set = self.resolve_sets[slot_idx];
+        let rcas_set = self.rcas_sets[slot_idx];
+        let resolve_key = (src_view, linear.view);
+        if self.resolve_bound[slot_idx] != resolve_key {
+            let src_info = [vk::DescriptorImageInfo::default()
+                .sampler(self.sampler)
+                .image_view(src_view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let linear_info = [vk::DescriptorImageInfo::default()
+                .image_view(linear.view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let resolve_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(resolve_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&src_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(resolve_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&linear_info),
+            ];
+            // SAFETY: slot's fence was waited by the caller before recording.
+            unsafe {
+                device.update_descriptor_sets(&resolve_writes, &[]);
+            }
+            self.resolve_bound[slot_idx] = resolve_key;
+        }
 
-        let rcas_set = self.rcas_sets[slot % self.rcas_sets.len()];
-        let out_a_info = [vk::DescriptorImageInfo::default()
-            .image_view(output_a.view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let rcas_writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(rcas_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&linear_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(rcas_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&out_a_info),
-        ];
-
-        // SAFETY: slot's fence was waited by the caller before recording.
-        unsafe {
-            device.update_descriptor_sets(&resolve_writes, &[]);
-            device.update_descriptor_sets(&rcas_writes, &[]);
+        let rcas_key = (linear.view, output_a.view);
+        if self.rcas_bound[slot_idx] != rcas_key {
+            let linear_info = [vk::DescriptorImageInfo::default()
+                .image_view(linear.view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let out_a_info = [vk::DescriptorImageInfo::default()
+                .image_view(output_a.view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            let rcas_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(rcas_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&linear_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(rcas_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&out_a_info),
+            ];
+            // SAFETY: slot's fence was waited by the caller before recording.
+            unsafe {
+                device.update_descriptor_sets(&rcas_writes, &[]);
+            }
+            self.rcas_bound[slot_idx] = rcas_key;
         }
 
         let resolve_push = ResolvePush {
@@ -522,7 +591,7 @@ impl PostProcessor {
             split_x,
             flags: rcas_flags,
             frame_index: self.frame_counter,
-            pad0: 0.0,
+            deband_grain,
             pad1: 0.0,
         };
         self.frame_counter = self.frame_counter.wrapping_add(1);
@@ -681,35 +750,43 @@ impl PostProcessor {
                 }
             }
 
-            let overlay_set = self.overlay_sets[slot % self.overlay_sets.len()];
-            let frame_info = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(output_a.view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let ui_info = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(ui_image.view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let out_b_info = [vk::DescriptorImageInfo::default()
-                .image_view(output_b.view)
-                .image_layout(vk::ImageLayout::GENERAL)];
-            let overlay_writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(overlay_set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&frame_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(overlay_set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&ui_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(overlay_set)
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&out_b_info),
-            ];
+            let overlay_set = self.overlay_sets[slot_idx];
+            let overlay_key = (output_a.view, ui_image.view, output_b.view);
+            if self.overlay_bound[slot_idx] != overlay_key {
+                let frame_info = [vk::DescriptorImageInfo::default()
+                    .sampler(self.sampler)
+                    .image_view(output_a.view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                let ui_info = [vk::DescriptorImageInfo::default()
+                    .sampler(self.sampler)
+                    .image_view(ui_image.view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                let out_b_info = [vk::DescriptorImageInfo::default()
+                    .image_view(output_b.view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                let overlay_writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(overlay_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&frame_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(overlay_set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&ui_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(overlay_set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&out_b_info),
+                ];
+                // SAFETY: slot's fence was waited and all resources stay alive.
+                unsafe {
+                    device.update_descriptor_sets(&overlay_writes, &[]);
+                }
+                self.overlay_bound[slot_idx] = overlay_key;
+            }
             let overlay_push = OverlayPush {
                 frame_size: [dst_w, dst_h],
                 panel_origin: [overlay.panel_origin.0, overlay.panel_origin.1],
@@ -729,7 +806,6 @@ impl PostProcessor {
 
             // SAFETY: slot's fence was waited and all resources stay alive.
             unsafe {
-                device.update_descriptor_sets(&overlay_writes, &[]);
                 image_barriers(
                     device,
                     command_buffer,

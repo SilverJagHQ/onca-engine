@@ -39,6 +39,10 @@ layout(push_constant) uniform CombinePush {
     float split_x;
     uint flags;
     uint frame_index;
+    float vibrance;
+    float pad0;
+    float pad1;
+    float pad2;
 } pc;
 
 const uint FLAG_AO_ENABLED     = 1u;
@@ -50,6 +54,7 @@ const uint FLAG_DST_SRGB       = 32u;
 const uint FLAG_SWAP_RB        = 64u;
 const uint FLAG_SPLIT          = 128u;
 const uint FLAG_STEADY_3D      = 256u;
+const uint FLAG_VIBRANCE       = 512u;
 
 const float SKY_THRESHOLD = 4000.0;
 
@@ -235,6 +240,32 @@ vec3 apply_agx(vec3 lin, bool src_hdr, bool punchy, float spike) {
     return out_lin;
 }
 
+// Skin-tone and highlight-safe vibrance applied in perceptual space so low-sat
+// surfaces gain depth without neon clipping, orange faces, or tinted highlights.
+vec3 apply_vibrance(vec3 lin, float amount) {
+    vec3 clamped = max(lin, vec3(0.0));
+    vec3 p = sqrt(clamped);
+    float luma = dot(p, vec3(0.2126, 0.7152, 0.0722));
+    float max_c = max(p.r, max(p.g, p.b));
+    float min_c = min(p.r, min(p.g, p.b));
+    float sat = clamp(max_c - min_c, 0.0, 1.0);
+
+    float sat_weight = amount >= 0.0 ? (1.0 - sat * 0.85) : 1.0;
+    float hi_guard = 1.0 - smoothstep(0.76, 0.98, max_c);
+    float skin_guard = 1.0;
+    if (amount > 0.0 && p.r > p.g && p.g > p.b) {
+        float span = max(p.r - p.b, 1e-4);
+        float hue_ratio = (p.g - p.b) / span;
+        float warm_hue = smoothstep(0.12, 0.28, hue_ratio) * (1.0 - smoothstep(0.55, 0.74, hue_ratio));
+        float mid_val = smoothstep(0.18, 0.35, luma) * (1.0 - smoothstep(0.75, 0.92, luma));
+        skin_guard = 1.0 - 0.55 * warm_hue * mid_val;
+    }
+
+    float gain = 1.0 + amount * sat_weight * hi_guard * skin_guard;
+    vec3 graded = max(vec3(luma) + (p - vec3(luma)) * gain, vec3(0.0));
+    return graded * graded;
+}
+
 void write_passthrough(ivec2 px, vec4 raw, bool src_srgb_hw, bool src_hdr, bool swap_rb) {
 #ifdef OUT_FP16
     vec3 pass_lin = (src_srgb_hw || src_hdr) ? raw.rgb : srgb_to_linear(raw.rgb);
@@ -321,6 +352,10 @@ void main() {
         bool punchy = (pc.flags & FLAG_TONEMAP_PUNCHY) != 0u;
         float spike = clamp(stats.spike_factor, 0.0, 1.0);
         lin = apply_agx(lin, src_hdr, punchy, spike);
+    }
+
+    if ((pc.flags & FLAG_VIBRANCE) != 0u && abs(pc.vibrance) > 0.001) {
+        lin = apply_vibrance(lin, clamp(pc.vibrance, -0.5, 1.0));
     }
 
 #ifdef OUT_FP16

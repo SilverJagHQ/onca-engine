@@ -14,11 +14,12 @@ use tiny_skia::{
 };
 
 use crate::rtx::{
-    PresentModeOverride, ReflexMode, TELEMETRY_HISTORY, TelemetrySnapshot, ToneMapMode,
+    DownsampleMode, MAX_RENDER_SCALE, MIN_RENDER_SCALE, OncaPreset, PresentModeOverride,
+    ReflexMode, TELEMETRY_HISTORY, TelemetrySnapshot, ToneMapMode, UpscalerMode,
 };
 
-pub(super) const PANEL_W: u32 = 416;
-pub(super) const PANEL_H: u32 = 768;
+pub(super) const PANEL_W: u32 = 432;
+pub(super) const PANEL_H: u32 = 780;
 pub(super) const PANEL_CORNER_RADIUS: f32 = 16.0;
 const PANEL_MARGIN_X: f32 = 24.0;
 const PANEL_MARGIN_Y: f32 = 24.0;
@@ -34,18 +35,21 @@ enum FontKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OverlayTab {
-    Visuals,
+    ScalePresets,
+    SceneColor,
     TexturesSync,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DragTarget {
+    RenderScale,
+    Rcas,
     GtaoIntensity,
     GtaoRadius,
     Exposure,
     Contrast,
-    Supersample,
-    Rcas,
+    Vibrance,
+    DebandGrain,
     LodBias,
     FpsLimit,
     SplitSlider,
@@ -56,10 +60,15 @@ enum DragTarget {
 enum HoverTarget {
     Tab(OverlayTab),
     Slider(DragTarget),
+    Preset(usize),
+    ScaleTick(usize),
+    UpscalerOption(usize),
+    DownsampleOption(usize),
+    DrsToggle,
+    DrsFpsOption(usize),
+    PostAaToggle,
     GtaoToggle,
     ToneMapOption(usize),
-    SsTick(usize),
-    PostAaToggle,
     AfOption(usize),
     ReflexOption(usize),
     PresentOption(usize),
@@ -95,19 +104,27 @@ impl BoxRect {
 }
 
 struct Layout {
-    tabs: [BoxRect; 2],
-    // Tab 0: 3D & Post
+    tabs: [BoxRect; 3],
+    // Tab 0: Scale & Presets
+    presets: [BoxRect; 8],
+    scale_slider: BoxRect,
+    scale_ticks: [BoxRect; 8],
+    upscaler_opts: [BoxRect; 3],
+    downsample_opts: [BoxRect; 2],
+    drs_toggle: BoxRect,
+    drs_fps_opts: [BoxRect; 4],
+    rcas_slider: BoxRect,
+    aa_toggle: BoxRect,
+    // Tab 1: 3D & Color
     gtao_toggle: BoxRect,
     gtao_intensity_slider: BoxRect,
     gtao_radius_slider: BoxRect,
     tonemap_opts: [BoxRect; 3],
     exposure_slider: BoxRect,
     contrast_slider: BoxRect,
-    ss_slider: BoxRect,
-    ss_ticks: [BoxRect; 5],
-    rcas_slider: BoxRect,
-    aa_toggle: BoxRect,
-    // Tab 1: Textures & Sync
+    vibrance_slider: BoxRect,
+    deband_grain_slider: BoxRect,
+    // Tab 2: Textures & Sync
     af_opts: [BoxRect; 4],
     lod_slider: BoxRect,
     reflex_opts: [BoxRect; 3],
@@ -124,52 +141,70 @@ fn layout() -> Layout {
     let lx = 20.0;
     let rw = PANEL_W as f32 - 40.0;
     let seg = |y: f32, h: f32, count: usize| -> Vec<BoxRect> {
-        let gap = 6.0;
+        let gap = 5.0;
         let w = (rw - gap * (count as f32 - 1.0)) / count as f32;
         (0..count)
             .map(|i| BoxRect::new(lx + i as f32 * (w + gap), y, w, h))
             .collect()
     };
-    let tabs_v = seg(188.0, 28.0, 2);
-    let tm_v = seg(362.0, 26.0, 3);
-    let ss_ticks_v = seg(524.0, 22.0, 5);
-    let af_v = seg(262.0, 26.0, 4);
-    let reflex_v = seg(386.0, 26.0, 3);
-    let present_v = seg(442.0, 26.0, 4);
-    let fps_v = seg(498.0, 24.0, 4);
+    let tabs_v = seg(184.0, 28.0, 3);
+    let p_row1 = seg(244.0, 22.0, 4);
+    let p_row2 = seg(271.0, 22.0, 4);
+    let t_row1 = seg(360.0, 20.0, 4);
+    let t_row2 = seg(385.0, 20.0, 4);
+    let up_v = seg(429.0, 24.0, 3);
+    let dn_v = seg(477.0, 24.0, 2);
+    let drs_v = seg(540.0, 22.0, 4);
+    let tm_v = seg(372.0, 26.0, 3);
+    let af_v = seg(260.0, 26.0, 4);
+    let reflex_v = seg(390.0, 26.0, 3);
+    let present_v = seg(446.0, 26.0, 4);
+    let fps_v = seg(504.0, 24.0, 4);
     Layout {
-        tabs: [tabs_v[0], tabs_v[1]],
-        gtao_toggle: BoxRect::new(lx + rw - 44.0, 248.0, 44.0, 22.0),
-        gtao_intensity_slider: BoxRect::new(lx, 286.0, rw, 16.0),
-        gtao_radius_slider: BoxRect::new(lx, 324.0, rw, 16.0),
-        tonemap_opts: [tm_v[0], tm_v[1], tm_v[2]],
-        exposure_slider: BoxRect::new(lx, 408.0, rw, 16.0),
-        contrast_slider: BoxRect::new(lx, 446.0, rw, 16.0),
-        ss_slider: BoxRect::new(lx, 504.0, rw, 16.0),
-        ss_ticks: [
-            ss_ticks_v[0],
-            ss_ticks_v[1],
-            ss_ticks_v[2],
-            ss_ticks_v[3],
-            ss_ticks_v[4],
+        tabs: [tabs_v[0], tabs_v[1], tabs_v[2]],
+        presets: [
+            p_row1[0], p_row1[1], p_row1[2], p_row1[3], p_row2[0], p_row2[1], p_row2[2], p_row2[3],
         ],
-        rcas_slider: BoxRect::new(lx, 568.0, rw, 16.0),
-        aa_toggle: BoxRect::new(lx + rw - 44.0, 596.0, 44.0, 22.0),
+        scale_slider: BoxRect::new(lx, 338.0, rw, 16.0),
+        scale_ticks: [
+            t_row1[0], t_row1[1], t_row1[2], t_row1[3], t_row2[0], t_row2[1], t_row2[2], t_row2[3],
+        ],
+        upscaler_opts: [up_v[0], up_v[1], up_v[2]],
+        downsample_opts: [dn_v[0], dn_v[1]],
+        drs_toggle: BoxRect::new(lx + rw - 44.0, 512.0, 44.0, 22.0),
+        drs_fps_opts: [drs_v[0], drs_v[1], drs_v[2], drs_v[3]],
+        rcas_slider: BoxRect::new(lx, 587.0, rw, 16.0),
+        aa_toggle: BoxRect::new(lx + rw - 44.0, 612.0, 44.0, 22.0),
+        gtao_toggle: BoxRect::new(lx + rw - 44.0, 246.0, 44.0, 22.0),
+        gtao_intensity_slider: BoxRect::new(lx, 288.0, rw, 16.0),
+        gtao_radius_slider: BoxRect::new(lx, 328.0, rw, 16.0),
+        tonemap_opts: [tm_v[0], tm_v[1], tm_v[2]],
+        exposure_slider: BoxRect::new(lx, 426.0, rw, 16.0),
+        contrast_slider: BoxRect::new(lx, 466.0, rw, 16.0),
+        vibrance_slider: BoxRect::new(lx, 534.0, rw, 16.0),
+        deband_grain_slider: BoxRect::new(lx, 574.0, rw, 16.0),
         af_opts: [af_v[0], af_v[1], af_v[2], af_v[3]],
         lod_slider: BoxRect::new(lx, 314.0, rw, 16.0),
         reflex_opts: [reflex_v[0], reflex_v[1], reflex_v[2]],
         present_opts: [present_v[0], present_v[1], present_v[2], present_v[3]],
         fps_presets: [fps_v[0], fps_v[1], fps_v[2], fps_v[3]],
-        fps_slider: BoxRect::new(lx, 532.0, rw, 16.0),
-        split_toggle: BoxRect::new(lx + rw - 44.0, 648.0, 44.0, 22.0),
-        split_slider: BoxRect::new(lx, 680.0, rw, 16.0),
-        reset_btn: BoxRect::new(lx, 716.0, 118.0, 26.0),
+        fps_slider: BoxRect::new(lx, 538.0, rw, 16.0),
+        split_toggle: BoxRect::new(lx + rw - 44.0, 660.0, 44.0, 22.0),
+        split_slider: BoxRect::new(lx, 692.0, rw, 16.0),
+        reset_btn: BoxRect::new(lx, 728.0, 118.0, 26.0),
     }
 }
 
+const SCALE_TICK_VALUES: [f32; 8] = [0.50, 0.59, 0.67, 0.77, 1.00, 1.25, 1.50, 2.00];
+const UPSCALER_VALUES: [UpscalerMode; 3] = [
+    UpscalerMode::Fsr1,
+    UpscalerMode::Sgsr1,
+    UpscalerMode::CatmullRom,
+];
+const DOWNSAMPLE_VALUES: [DownsampleMode; 2] = [DownsampleMode::Lanczos2, DownsampleMode::Mitchell];
+const DRS_FPS_PRESETS: [u32; 4] = [60, 90, 120, 165];
 const TONEMAP_VALUES: [ToneMapMode; 3] =
     [ToneMapMode::Off, ToneMapMode::AgX, ToneMapMode::AgxPunchy];
-const SS_TICK_VALUES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 const AF_VALUES: [u32; 4] = [0, 4, 8, 16];
 const REFLEX_VALUES: [ReflexMode; 3] = [ReflexMode::Off, ReflexMode::On, ReflexMode::Boost];
 const PRESENT_VALUES: [PresentModeOverride; 4] = [
@@ -579,7 +614,7 @@ impl OverlayController {
     fn new() -> Self {
         Self {
             open: false,
-            tab: OverlayTab::Visuals,
+            tab: OverlayTab::ScalePresets,
             anim_progress: 0.0,
             last_tick: Instant::now(),
             hover: None,
@@ -662,10 +697,10 @@ impl OverlayController {
                 let ly = y - oy;
                 if !down {
                     if let Some(drag) = self.dragging.take() {
-                        if drag == DragTarget::Supersample
+                        if drag == DragTarget::RenderScale
                             && let Some(preview) = self.ss_preview.take()
                         {
-                            cfg.set_supersample_scale(preview);
+                            cfg.set_render_scale(preview);
                         }
                         cfg.save();
                         self.dirty = true;
@@ -697,21 +732,41 @@ impl OverlayController {
                             self.dragging = Some(drag);
                             self.apply_drag(drag, x, lx, width);
                         }
+                        HoverTarget::Preset(i) => {
+                            self.ss_preview = None;
+                            cfg.apply_preset(OncaPreset::ALL[i]);
+                        }
+                        HoverTarget::ScaleTick(i) => {
+                            self.ss_preview = None;
+                            cfg.set_render_scale(SCALE_TICK_VALUES[i]);
+                            cfg.save();
+                        }
+                        HoverTarget::UpscalerOption(i) => {
+                            cfg.set_upscaler_mode(UPSCALER_VALUES[i]);
+                            cfg.save();
+                        }
+                        HoverTarget::DownsampleOption(i) => {
+                            cfg.set_downsample_mode(DOWNSAMPLE_VALUES[i]);
+                            cfg.save();
+                        }
+                        HoverTarget::DrsToggle => {
+                            cfg.set_auto_scale(!cfg.auto_scale());
+                            cfg.save();
+                        }
+                        HoverTarget::DrsFpsOption(i) => {
+                            cfg.set_drs_target_fps(DRS_FPS_PRESETS[i]);
+                            cfg.save();
+                        }
+                        HoverTarget::PostAaToggle => {
+                            cfg.set_post_aa(!cfg.post_aa());
+                            cfg.save();
+                        }
                         HoverTarget::GtaoToggle => {
                             cfg.set_gtao_enabled(!cfg.gtao_enabled());
                             cfg.save();
                         }
                         HoverTarget::ToneMapOption(i) => {
                             cfg.set_tonemap_mode(TONEMAP_VALUES[i]);
-                            cfg.save();
-                        }
-                        HoverTarget::SsTick(i) => {
-                            self.ss_preview = None;
-                            cfg.set_supersample_scale(SS_TICK_VALUES[i]);
-                            cfg.save();
-                        }
-                        HoverTarget::PostAaToggle => {
-                            cfg.set_post_aa(!cfg.post_aa());
                             cfg.save();
                         }
                         HoverTarget::AfOption(i) => {
@@ -751,6 +806,16 @@ impl OverlayController {
         let cfg = crate::rtx::config();
         let l = layout();
         match drag {
+            DragTarget::RenderScale => {
+                let t = l.scale_slider.t_x(local_x);
+                let val = MIN_RENDER_SCALE + t * (MAX_RENDER_SCALE - MIN_RENDER_SCALE);
+                let snapped = (val * 100.0).round() / 100.0;
+                self.ss_preview = Some(snapped.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE));
+            }
+            DragTarget::Rcas => {
+                let t = l.rcas_slider.t_x(local_x);
+                cfg.set_rcas_strength((t * 100.0).round() / 100.0);
+            }
             DragTarget::GtaoIntensity => {
                 let t = l.gtao_intensity_slider.t_x(local_x);
                 let val = (t * 2.0 * 20.0).round() / 20.0;
@@ -771,15 +836,14 @@ impl OverlayController {
                 let val = 0.8 + (t * 0.6 * 20.0).round() / 20.0;
                 cfg.set_contrast(val);
             }
-            DragTarget::Supersample => {
-                let t = l.ss_slider.t_x(local_x);
-                let val = 1.0 + t;
-                let snapped = (val * 20.0).round() / 20.0;
-                self.ss_preview = Some(snapped.clamp(1.0, 2.0));
+            DragTarget::Vibrance => {
+                let t = l.vibrance_slider.t_x(local_x);
+                let val = -0.5 + (t * 1.5 * 20.0).round() / 20.0;
+                cfg.set_vibrance(val);
             }
-            DragTarget::Rcas => {
-                let t = l.rcas_slider.t_x(local_x);
-                cfg.set_rcas_strength((t * 100.0).round() / 100.0);
+            DragTarget::DebandGrain => {
+                let t = l.deband_grain_slider.t_x(local_x);
+                cfg.set_deband_grain((t * 100.0).round() / 100.0);
             }
             DragTarget::LodBias => {
                 let t = l.lod_slider.t_x(local_x);
@@ -874,7 +938,7 @@ impl OverlayController {
         self.fonts.draw_text(
             &mut self.pixmap,
             FontKind::Sans,
-            "ONCA RTX ULTRA",
+            "ONCA",
             32.0,
             34.0,
             16.5,
@@ -899,8 +963,32 @@ impl OverlayController {
             [140, 165, 188, 255],
         );
 
-        // 3D hook status badge + Reflex status badge.
-        let badge_3d = BoxRect::new(w - 150.0, 20.0, 52.0, 22.0);
+        // Live scaling mode badge + 3D hook badge + Reflex status badge.
+        let mode_badge_txt = cfg.mode_badge();
+        let mode_rect = BoxRect::new(w - 234.0, 20.0, 96.0, 22.0);
+        fill_rounded_rect(
+            &mut self.pixmap,
+            mode_rect,
+            11.0,
+            Color::from_rgba8(203, 213, 225, 34),
+        );
+        stroke_rounded_rect(
+            &mut self.pixmap,
+            mode_rect,
+            11.0,
+            1.0,
+            Color::from_rgba8(203, 213, 225, 155),
+        );
+        self.fonts.draw_text_centered(
+            &mut self.pixmap,
+            FontKind::Mono,
+            &mode_badge_txt,
+            mode_rect,
+            9.0,
+            [236, 244, 252, 255],
+        );
+
+        let badge_3d = BoxRect::new(w - 132.0, 20.0, 50.0, 22.0);
         let scene_3d_on = snap.scene_3d_active && cfg.scene_3d_active();
         fill_rounded_rect(
             &mut self.pixmap,
@@ -928,7 +1016,7 @@ impl OverlayController {
             FontKind::Mono,
             if scene_3d_on { "3D ON" } else { "3D --" },
             badge_3d,
-            9.2,
+            9.0,
             if scene_3d_on {
                 [120, 242, 255, 255]
             } else {
@@ -937,7 +1025,7 @@ impl OverlayController {
         );
 
         let reflex_on = snap.reflex_supported && cfg.reflex_mode() != ReflexMode::Off;
-        let badge_rect = BoxRect::new(w - 92.0, 20.0, 72.0, 22.0);
+        let badge_rect = BoxRect::new(w - 76.0, 20.0, 56.0, 22.0);
         fill_rounded_rect(
             &mut self.pixmap,
             badge_rect,
@@ -962,9 +1050,9 @@ impl OverlayController {
         self.fonts.draw_text_centered(
             &mut self.pixmap,
             FontKind::Mono,
-            if reflex_on { "REFLEX" } else { "NO-RFLX" },
+            if reflex_on { "REFLEX" } else { "NO-RFX" },
             badge_rect,
-            9.2,
+            9.0,
             if reflex_on {
                 [0, 235, 170, 255]
             } else {
@@ -980,7 +1068,7 @@ impl OverlayController {
         );
 
         // Live Telemetry & Frametime Graph Card.
-        let graph_card = BoxRect::new(20.0, 70.0, w - 40.0, 110.0);
+        let graph_card = BoxRect::new(20.0, 70.0, w - 40.0, 106.0);
         fill_rounded_rect(
             &mut self.pixmap,
             graph_card,
@@ -1026,12 +1114,13 @@ impl OverlayController {
             [148, 174, 198, 255],
         );
 
-        let plot = BoxRect::new(30.0, 102.0, w - 60.0, 68.0);
+        let plot = BoxRect::new(30.0, 102.0, w - 60.0, 64.0);
         draw_frametime_graph(&mut self.pixmap, plot, snap);
 
-        // Tab switcher pills.
+        // 3-Tab switcher pills.
         let tab_defs = [
-            (OverlayTab::Visuals, "3D & POST"),
+            (OverlayTab::ScalePresets, "SCALE & PRESETS"),
+            (OverlayTab::SceneColor, "3D & COLOR"),
             (OverlayTab::TexturesSync, "TEXTURES & SYNC"),
         ];
         for (i, (tab, label)) in tab_defs.iter().enumerate() {
@@ -1040,20 +1129,160 @@ impl OverlayController {
                 label,
                 self.tab == *tab,
                 self.hover == Some(HoverTarget::Tab(*tab)),
-                10.8,
+                9.6,
             );
         }
 
         match self.tab {
-            OverlayTab::Visuals => {
-                self.draw_section_header("3D SCENE (PRE-HUD)", 234.0);
+            OverlayTab::ScalePresets => {
+                self.draw_section_header("ONE-CLICK PRESETS", 232.0);
+                for (i, &preset) in OncaPreset::ALL.iter().enumerate() {
+                    self.draw_pill_option(
+                        l.presets[i],
+                        preset.short_label(),
+                        false,
+                        self.hover == Some(HoverTarget::Preset(i)),
+                        9.2,
+                    );
+                }
+
+                self.draw_section_header("RENDER SCALE & FILTERS", 314.0);
+                let active_scale = self.ss_preview.unwrap_or_else(|| cfg.active_render_scale());
+                let scale_label = if cfg.auto_scale() {
+                    format!("Render Scale (DRS max {:.2}x)", cfg.render_scale())
+                } else {
+                    "Render Scale".to_owned()
+                };
+                let scale_val = if snap.dst_extent.0 > 0 && snap.dst_extent.1 > 0 {
+                    let target_w = (snap.dst_extent.0 as f32 * active_scale).round() as u32;
+                    let target_h = (snap.dst_extent.1 as f32 * active_scale).round() as u32;
+                    format!("{active_scale:.2}x ({target_w}x{target_h})")
+                } else {
+                    format!("{active_scale:.2}x")
+                };
+                let slider_val = self.ss_preview.unwrap_or_else(|| cfg.render_scale());
+                self.draw_slider_row(
+                    &scale_label,
+                    &scale_val,
+                    332.0,
+                    l.scale_slider,
+                    ((slider_val - MIN_RENDER_SCALE) / (MAX_RENDER_SCALE - MIN_RENDER_SCALE))
+                        .clamp(0.0, 1.0),
+                    self.hover == Some(HoverTarget::Slider(DragTarget::RenderScale))
+                        || self.dragging == Some(DragTarget::RenderScale),
+                );
+                for (i, &tick) in SCALE_TICK_VALUES.iter().enumerate() {
+                    let selected = (slider_val - tick).abs() < 0.015;
+                    let hovered = self.hover == Some(HoverTarget::ScaleTick(i));
+                    let label = format!("{tick:.2}x");
+                    self.draw_pill_option(l.scale_ticks[i], &label, selected, hovered, 9.6);
+                }
+
+                self.fonts.draw_text(
+                    &mut self.pixmap,
+                    FontKind::Sans,
+                    "Upscaler (< 1.00x)",
+                    20.0,
+                    423.0,
+                    11.5,
+                    [185, 200, 215, 255],
+                );
+                let cur_up = cfg.upscaler_mode();
+                let up_labels = ["FSR 1 (EASU)", "SGSR 1", "Catmull-Rom"];
+                for (i, &val) in UPSCALER_VALUES.iter().enumerate() {
+                    self.draw_pill_option(
+                        l.upscaler_opts[i],
+                        up_labels[i],
+                        cur_up == val,
+                        self.hover == Some(HoverTarget::UpscalerOption(i)),
+                        9.8,
+                    );
+                }
+
+                self.fonts.draw_text(
+                    &mut self.pixmap,
+                    FontKind::Sans,
+                    "Supersampling Downsampler (> 1.00x)",
+                    20.0,
+                    471.0,
+                    11.5,
+                    [185, 200, 215, 255],
+                );
+                let cur_dn = cfg.downsample_mode();
+                let dn_labels = ["Lanczos-2 (Crisp)", "Mitchell (Filmic)"];
+                for (i, &val) in DOWNSAMPLE_VALUES.iter().enumerate() {
+                    self.draw_pill_option(
+                        l.downsample_opts[i],
+                        dn_labels[i],
+                        cur_dn == val,
+                        self.hover == Some(HoverTarget::DownsampleOption(i)),
+                        10.2,
+                    );
+                }
+
+                let drs_target = cfg.drs_target_fps();
+                self.fonts.draw_text(
+                    &mut self.pixmap,
+                    FontKind::Sans,
+                    &format!("Dynamic Resolution (DRS Target {drs_target} FPS)"),
+                    20.0,
+                    527.0,
+                    11.5,
+                    [218, 228, 238, 255],
+                );
+                draw_toggle(
+                    &mut self.pixmap,
+                    l.drs_toggle,
+                    cfg.auto_scale(),
+                    self.hover == Some(HoverTarget::DrsToggle),
+                );
+                let drs_labels = ["60 FPS", "90 FPS", "120 FPS", "165 FPS"];
+                for (i, &val) in DRS_FPS_PRESETS.iter().enumerate() {
+                    self.draw_pill_option(
+                        l.drs_fps_opts[i],
+                        drs_labels[i],
+                        drs_target == val,
+                        self.hover == Some(HoverTarget::DrsFpsOption(i)),
+                        9.6,
+                    );
+                }
+
+                let rcas = cfg.rcas_strength();
+                self.draw_slider_row(
+                    "RCAS Sharpening",
+                    &format!("{}%", (rcas * 100.0).round() as u32),
+                    581.0,
+                    l.rcas_slider,
+                    rcas,
+                    self.hover == Some(HoverTarget::Slider(DragTarget::Rcas))
+                        || self.dragging == Some(DragTarget::Rcas),
+                );
+
+                self.fonts.draw_text(
+                    &mut self.pixmap,
+                    FontKind::Sans,
+                    "Spatial AA (FXAA 3.11 Text-Safe @ 1.00x)",
+                    20.0,
+                    627.0,
+                    11.5,
+                    [218, 228, 238, 255],
+                );
+                draw_toggle(
+                    &mut self.pixmap,
+                    l.aa_toggle,
+                    cfg.post_aa(),
+                    self.hover == Some(HoverTarget::PostAaToggle),
+                );
+            }
+            OverlayTab::SceneColor => {
+                self.draw_section_header("3D SCENE (PRE-HUD)", 232.0);
 
                 self.fonts.draw_text(
                     &mut self.pixmap,
                     FontKind::Sans,
                     "Ambient Occlusion (VBAO / GTAO)",
                     20.0,
-                    263.0,
+                    261.0,
                     12.2,
                     [222, 232, 242, 255],
                 );
@@ -1068,7 +1297,7 @@ impl OverlayController {
                 self.draw_slider_row(
                     "AO Intensity",
                     &format!("{ao_int:.2}x"),
-                    280.0,
+                    282.0,
                     l.gtao_intensity_slider,
                     (ao_int / 2.0).clamp(0.0, 1.0),
                     self.hover == Some(HoverTarget::Slider(DragTarget::GtaoIntensity))
@@ -1079,7 +1308,7 @@ impl OverlayController {
                 self.draw_slider_row(
                     "AO Radius",
                     &format!("{ao_rad:.2}"),
-                    318.0,
+                    322.0,
                     l.gtao_radius_slider,
                     ((ao_rad - 0.5) / 3.5).clamp(0.0, 1.0),
                     self.hover == Some(HoverTarget::Slider(DragTarget::GtaoRadius))
@@ -1091,7 +1320,7 @@ impl OverlayController {
                     FontKind::Sans,
                     "Filmic Tone Mapping (AgX)",
                     20.0,
-                    356.0,
+                    366.0,
                     11.8,
                     [185, 200, 215, 255],
                 );
@@ -1111,7 +1340,7 @@ impl OverlayController {
                 self.draw_slider_row(
                     "Exposure Trim",
                     &format!("{exp:+.2} EV"),
-                    402.0,
+                    420.0,
                     l.exposure_slider,
                     ((exp + 1.0) / 2.0).clamp(0.0, 1.0),
                     self.hover == Some(HoverTarget::Slider(DragTarget::Exposure))
@@ -1122,75 +1351,46 @@ impl OverlayController {
                 self.draw_slider_row(
                     "Contrast Punch",
                     &format!("{con:.2}x"),
-                    440.0,
+                    460.0,
                     l.contrast_slider,
                     ((con - 0.8) / 0.6).clamp(0.0, 1.0),
                     self.hover == Some(HoverTarget::Slider(DragTarget::Contrast))
                         || self.dragging == Some(DragTarget::Contrast),
                 );
 
-                self.draw_section_header("OUTPUT SCALING & SHARPEN", 482.0);
+                self.draw_section_header("COLOR & FINISHING", 508.0);
 
-                let active_ss = self.ss_preview.unwrap_or_else(|| cfg.supersample_scale());
-                let ss_value_text = if snap.dst_extent.0 > 0 && snap.dst_extent.1 > 0 {
-                    let target_w = (snap.dst_extent.0 as f32 * active_ss).round() as u32;
-                    let target_h = (snap.dst_extent.1 as f32 * active_ss).round() as u32;
-                    format!("{active_ss:.2}x ({target_w}x{target_h})")
-                } else {
-                    format!("{active_ss:.2}x")
-                };
+                let vib = cfg.vibrance();
                 self.draw_slider_row(
-                    "Supersampling Scale",
-                    &ss_value_text,
-                    498.0,
-                    l.ss_slider,
-                    (active_ss - 1.0).clamp(0.0, 1.0),
-                    self.hover == Some(HoverTarget::Slider(DragTarget::Supersample))
-                        || self.dragging == Some(DragTarget::Supersample),
+                    "Vibrance (3D Skin-Safe)",
+                    &format!("{vib:+.2}"),
+                    528.0,
+                    l.vibrance_slider,
+                    ((vib + 0.5) / 1.5).clamp(0.0, 1.0),
+                    self.hover == Some(HoverTarget::Slider(DragTarget::Vibrance))
+                        || self.dragging == Some(DragTarget::Vibrance),
                 );
-                for (i, &tick) in SS_TICK_VALUES.iter().enumerate() {
-                    let selected = (active_ss - tick).abs() < 0.03;
-                    let hovered = self.hover == Some(HoverTarget::SsTick(i));
-                    let label = format!("{tick:.2}x");
-                    self.draw_pill_option(l.ss_ticks[i], &label, selected, hovered, 10.0);
-                }
 
-                let rcas = cfg.rcas_strength();
+                let grain = cfg.deband_grain();
                 self.draw_slider_row(
-                    "RCAS Sharpening",
-                    &format!("{}%", (rcas * 100.0).round() as u32),
-                    562.0,
-                    l.rcas_slider,
-                    rcas,
-                    self.hover == Some(HoverTarget::Slider(DragTarget::Rcas))
-                        || self.dragging == Some(DragTarget::Rcas),
-                );
-
-                self.fonts.draw_text(
-                    &mut self.pixmap,
-                    FontKind::Sans,
-                    "Post-AA (FXAA 3.11 @ 1.0x)",
-                    20.0,
-                    611.0,
-                    12.2,
-                    [218, 228, 238, 255],
-                );
-                draw_toggle(
-                    &mut self.pixmap,
-                    l.aa_toggle,
-                    cfg.post_aa(),
-                    self.hover == Some(HoverTarget::PostAaToggle),
+                    "Film Grain & Deband",
+                    &format!("{}%", (grain * 100.0).round() as u32),
+                    568.0,
+                    l.deband_grain_slider,
+                    grain,
+                    self.hover == Some(HoverTarget::Slider(DragTarget::DebandGrain))
+                        || self.dragging == Some(DragTarget::DebandGrain),
                 );
             }
             OverlayTab::TexturesSync => {
-                self.draw_section_header("TEXTURE CRISPNESS", 234.0);
+                self.draw_section_header("TEXTURE CRISPNESS", 232.0);
 
                 self.fonts.draw_text(
                     &mut self.pixmap,
                     FontKind::Sans,
                     "Anisotropic Filtering",
                     20.0,
-                    256.0,
+                    254.0,
                     12.0,
                     [185, 200, 215, 255],
                 );
@@ -1219,14 +1419,14 @@ impl OverlayController {
                         || self.dragging == Some(DragTarget::LodBias),
                 );
 
-                self.draw_section_header("LATENCY & SYNC", 358.0);
+                self.draw_section_header("LATENCY & SYNC", 362.0);
 
                 self.fonts.draw_text(
                     &mut self.pixmap,
                     FontKind::Sans,
                     "NVIDIA Reflex (VK_NV_low_latency2)",
                     20.0,
-                    380.0,
+                    384.0,
                     11.8,
                     [185, 200, 215, 255],
                 );
@@ -1253,7 +1453,7 @@ impl OverlayController {
                     FontKind::Sans,
                     active_pm_label,
                     20.0,
-                    436.0,
+                    440.0,
                     11.8,
                     [185, 200, 215, 255],
                 );
@@ -1280,7 +1480,7 @@ impl OverlayController {
                     FontKind::Sans,
                     "FPS Limit",
                     20.0,
-                    492.0,
+                    498.0,
                     11.8,
                     [185, 200, 215, 255],
                 );
@@ -1289,7 +1489,7 @@ impl OverlayController {
                     FontKind::Mono,
                     &fps_val_txt,
                     w - 20.0,
-                    492.0,
+                    498.0,
                     11.5,
                     [0, 232, 165, 255],
                 );
@@ -1316,7 +1516,7 @@ impl OverlayController {
         // Persistent Footer: Split-Screen Before / After + Reset Defaults
         fill_rect(
             &mut self.pixmap,
-            BoxRect::new(20.0, 636.0, w - 40.0, 1.0),
+            BoxRect::new(20.0, 648.0, w - 40.0, 1.0),
             Color::from_rgba8(255, 255, 255, 18),
         );
         self.fonts.draw_text(
@@ -1324,7 +1524,7 @@ impl OverlayController {
             FontKind::Sans,
             "Split-Screen Before / After",
             20.0,
-            663.0,
+            675.0,
             12.5,
             [228, 238, 248, 255],
         );
@@ -1389,7 +1589,7 @@ impl OverlayController {
             FontKind::Mono,
             footer_msg,
             w - 20.0,
-            733.0,
+            745.0,
             10.0,
             footer_col,
         );
@@ -1509,13 +1709,55 @@ fn hit_test(tab: OverlayTab, lx: f32, ly: f32) -> Option<HoverTarget> {
     let l = layout();
     let pad = |r: BoxRect| BoxRect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0);
     if l.tabs[0].contains(lx, ly) {
-        return Some(HoverTarget::Tab(OverlayTab::Visuals));
+        return Some(HoverTarget::Tab(OverlayTab::ScalePresets));
     }
     if l.tabs[1].contains(lx, ly) {
+        return Some(HoverTarget::Tab(OverlayTab::SceneColor));
+    }
+    if l.tabs[2].contains(lx, ly) {
         return Some(HoverTarget::Tab(OverlayTab::TexturesSync));
     }
     match tab {
-        OverlayTab::Visuals => {
+        OverlayTab::ScalePresets => {
+            for (i, r) in l.presets.iter().enumerate() {
+                if r.contains(lx, ly) {
+                    return Some(HoverTarget::Preset(i));
+                }
+            }
+            if pad(l.scale_slider).contains(lx, ly) {
+                return Some(HoverTarget::Slider(DragTarget::RenderScale));
+            }
+            for (i, r) in l.scale_ticks.iter().enumerate() {
+                if r.contains(lx, ly) {
+                    return Some(HoverTarget::ScaleTick(i));
+                }
+            }
+            for (i, r) in l.upscaler_opts.iter().enumerate() {
+                if r.contains(lx, ly) {
+                    return Some(HoverTarget::UpscalerOption(i));
+                }
+            }
+            for (i, r) in l.downsample_opts.iter().enumerate() {
+                if r.contains(lx, ly) {
+                    return Some(HoverTarget::DownsampleOption(i));
+                }
+            }
+            if pad(l.drs_toggle).contains(lx, ly) {
+                return Some(HoverTarget::DrsToggle);
+            }
+            for (i, r) in l.drs_fps_opts.iter().enumerate() {
+                if r.contains(lx, ly) {
+                    return Some(HoverTarget::DrsFpsOption(i));
+                }
+            }
+            if pad(l.rcas_slider).contains(lx, ly) {
+                return Some(HoverTarget::Slider(DragTarget::Rcas));
+            }
+            if pad(l.aa_toggle).contains(lx, ly) {
+                return Some(HoverTarget::PostAaToggle);
+            }
+        }
+        OverlayTab::SceneColor => {
             if pad(l.gtao_toggle).contains(lx, ly) {
                 return Some(HoverTarget::GtaoToggle);
             }
@@ -1536,19 +1778,11 @@ fn hit_test(tab: OverlayTab, lx: f32, ly: f32) -> Option<HoverTarget> {
             if pad(l.contrast_slider).contains(lx, ly) {
                 return Some(HoverTarget::Slider(DragTarget::Contrast));
             }
-            if pad(l.ss_slider).contains(lx, ly) {
-                return Some(HoverTarget::Slider(DragTarget::Supersample));
+            if pad(l.vibrance_slider).contains(lx, ly) {
+                return Some(HoverTarget::Slider(DragTarget::Vibrance));
             }
-            for (i, r) in l.ss_ticks.iter().enumerate() {
-                if r.contains(lx, ly) {
-                    return Some(HoverTarget::SsTick(i));
-                }
-            }
-            if pad(l.rcas_slider).contains(lx, ly) {
-                return Some(HoverTarget::Slider(DragTarget::Rcas));
-            }
-            if pad(l.aa_toggle).contains(lx, ly) {
-                return Some(HoverTarget::PostAaToggle);
+            if pad(l.deband_grain_slider).contains(lx, ly) {
+                return Some(HoverTarget::Slider(DragTarget::DebandGrain));
             }
         }
         OverlayTab::TexturesSync => {
@@ -1898,25 +2132,42 @@ mod tests {
         assert_eq!(pixels.len(), (PANEL_W * PANEL_H * 4) as usize);
         assert!(pixels.iter().any(|&b| b != 0));
 
-        // Clicking inside Tab 0 sliders hits GTAO and Supersample targets cleanly.
+        // Tab 0 (Scale & Presets): render scale slider + preset buttons hit cleanly.
         let l = layout();
         let origin = ctrl.panel_origin(1200);
+        let sx = origin.0 + l.scale_slider.x + l.scale_slider.w * 0.5;
+        let sy = origin.1 + l.scale_slider.y + l.scale_slider.h * 0.5;
+        assert!(matches!(
+            hit_test(OverlayTab::ScalePresets, sx - origin.0, sy - origin.1),
+            Some(HoverTarget::Slider(DragTarget::RenderScale))
+        ));
+        let px = origin.0 + l.presets[4].x + l.presets[4].w * 0.5;
+        let py = origin.1 + l.presets[4].y + l.presets[4].h * 0.5;
+        assert_eq!(
+            hit_test(OverlayTab::ScalePresets, px - origin.0, py - origin.1),
+            Some(HoverTarget::Preset(4))
+        );
+        // Tab 1 (3D & Color): GTAO and Vibrance sliders hit cleanly.
+        ctrl.tab = OverlayTab::SceneColor;
+        ctrl.dirty = true;
+        let state1 = ctrl.tick_and_render(1200, state.revision);
+        assert!(state1.pixels.is_some());
         let gx = origin.0 + l.gtao_intensity_slider.x + l.gtao_intensity_slider.w * 0.5;
         let gy = origin.1 + l.gtao_intensity_slider.y + l.gtao_intensity_slider.h * 0.5;
         assert!(matches!(
-            hit_test(OverlayTab::Visuals, gx - origin.0, gy - origin.1),
+            hit_test(OverlayTab::SceneColor, gx - origin.0, gy - origin.1),
             Some(HoverTarget::Slider(DragTarget::GtaoIntensity))
         ));
-        let sx = origin.0 + l.ss_slider.x + l.ss_slider.w * 0.5;
-        let sy = origin.1 + l.ss_slider.y + l.ss_slider.h * 0.5;
+        let vx = origin.0 + l.vibrance_slider.x + l.vibrance_slider.w * 0.5;
+        let vy = origin.1 + l.vibrance_slider.y + l.vibrance_slider.h * 0.5;
         assert!(matches!(
-            hit_test(OverlayTab::Visuals, sx - origin.0, sy - origin.1),
-            Some(HoverTarget::Slider(DragTarget::Supersample))
+            hit_test(OverlayTab::SceneColor, vx - origin.0, vy - origin.1),
+            Some(HoverTarget::Slider(DragTarget::Vibrance))
         ));
-        // Switching to Tab 1 renders and hits AF / LOD / Sync controls cleanly.
+        // Tab 2 (Textures & Sync): LOD / AF / Sync controls hit cleanly.
         ctrl.tab = OverlayTab::TexturesSync;
         ctrl.dirty = true;
-        let state2 = ctrl.tick_and_render(1200, state.revision);
+        let state2 = ctrl.tick_and_render(1200, state1.revision);
         assert!(state2.pixels.is_some());
         let lx = origin.0 + l.lod_slider.x + l.lod_slider.w * 0.5;
         let ly = origin.1 + l.lod_slider.y + l.lod_slider.h * 0.5;

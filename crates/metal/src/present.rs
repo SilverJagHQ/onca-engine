@@ -236,7 +236,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         else {
             return std::ptr::null_mut();
         };
-        let ss = crate::rtx::config().supersample_scale();
+        let ss = crate::rtx::config().active_render_scale();
         width = ((w as f32) * ss).round().max(1.0) as u32;
         height = ((h as f32) * ss).round().max(1.0) as u32;
     }

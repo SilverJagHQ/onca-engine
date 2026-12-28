@@ -14,7 +14,7 @@ layout(push_constant) uniform RcasPush {
     float split_x;
     uint flags;
     uint frame_index;
-    float pad0;
+    float deband_grain;
     float pad1;
 } pc;
 
@@ -65,6 +65,7 @@ void main() {
     bool raw_side = split_on && (float(px.x) < pc.split_x);
 
     float out_alpha = 1.0;
+    float local_contrast = 1.0;
     vec3 out_linear;
     if (raw_side || !rcas_on) {
         vec4 center_src = imageLoad(src_linear, px);
@@ -72,6 +73,7 @@ void main() {
             out_alpha = clamp(center_src.a, 0.0, 1.0);
         }
         out_linear = max(center_src.rgb, vec3(0.0));
+        local_contrast = 0.0;
     } else {
         if (preserve_alpha) {
             out_alpha = clamp(imageLoad(src_linear, px).a, 0.0, 1.0);
@@ -92,10 +94,11 @@ void main() {
 
         float mn4 = min(min(min(lN, lS), min(lW, lE)), lC);
         float mx4 = max(max(max(lN, lS), max(lW, lE)), lC);
+        local_contrast = mx4 - mn4;
 
         // Attenuate sharpening on extreme binary step edges (crisp 2D UI text
         // and HUD icons) while keeping full strength on 3D textures and foliage.
-        float ui_edge_guard = 1.0 - 0.55 * smoothstep(0.45, 0.85, mx4 - mn4);
+        float ui_edge_guard = 1.0 - 0.55 * smoothstep(0.45, 0.85, local_contrast);
 
         float limit_min = -mn4 / max(4.0 * mx4, 1e-5);
         float limit_max = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -1e-5);
@@ -113,7 +116,24 @@ void main() {
     if (!raw_side && out_alpha >= 0.999) {
         float n1 = ign(vec2(px));
         float n2 = ign(vec2(px) + vec2(5.588238, 11.176476));
-        srgb = clamp(srgb + (n1 - n2) / 255.0, 0.0, 1.0);
+        float dither = (n1 - n2) / 255.0;
+        if (pc.deband_grain > 0.001) {
+            // Gradient-aware debanding + midtone-weighted photographic film grain
+            // (rolls off to zero in pure blacks and pure white highlights/text).
+            float strength = clamp(pc.deband_grain, 0.0, 1.0);
+            float flat_grad = 1.0 - smoothstep(0.02, 0.14, local_contrast);
+            vec2 t_shift = vec2(float(pc.frame_index & 63u)) * vec2(5.588238, 11.176476);
+            float g1 = ign(vec2(px) + t_shift);
+            float g2 = ign(vec2(px) + t_shift + vec2(17.0, 31.0));
+            float tri = g1 - g2;
+            float luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+            float midtone_bell = 4.0 * luma * (1.0 - luma);
+            float deband = tri * (1.6 / 255.0) * strength * flat_grad;
+            float grain = tri * (0.026 * strength) * midtone_bell;
+            srgb = clamp(srgb + dither + deband + grain, 0.0, 1.0);
+        } else {
+            srgb = clamp(srgb + dither, 0.0, 1.0);
+        }
     }
 
     if (preserve_alpha) {
