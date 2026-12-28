@@ -1074,9 +1074,28 @@ fn show_cursor() {
 static HIDDEN_UNTIL_MOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the program wants the pointer on screen, chrome aside.
-fn wants_visible() -> bool {
+pub(crate) fn wants_visible() -> bool {
     HIDDEN.load(std::sync::atomic::Ordering::Acquire) <= 0
         && !HIDDEN_UNTIL_MOVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Set while no window of this process has host focus, so other applications
+/// keep a visible cursor without clearing the guest's counted hide level.
+static HOST_UNFOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Force the next [`apply`] / [`show`] to re-submit the cursor shape to SDL.
+/// Wayland compositors reset the surface cursor on pointer entry and focus
+/// transitions, which would otherwise desynchronise [`SHOWN`].
+pub(crate) fn invalidate_host_cursor() {
+    SHOWN.store(usize::MAX, std::sync::atomic::Ordering::Release);
+}
+
+/// Reflect host window focus in cursor visibility without altering the guest's
+/// requested hide count.
+pub(crate) fn set_host_focused(focused: bool) {
+    HOST_UNFOCUSED.store(!focused, std::sync::atomic::Ordering::Release);
+    invalidate_host_cursor();
+    sync_visibility();
 }
 
 /// Put SDL's pointer visibility where the program's hide state says.
@@ -1088,7 +1107,18 @@ fn wants_visible() -> bool {
 pub fn sync_visibility() {
     let over_chrome = OVER_CHROME.load(std::sync::atomic::Ordering::Acquire);
     let forced = FORCED_VISIBLE.load(std::sync::atomic::Ordering::Acquire);
-    sdl3::video::set_cursor_visible(over_chrome || forced || wants_visible());
+    let unfocused = HOST_UNFOCUSED.load(std::sync::atomic::Ordering::Acquire);
+    sdl3::video::set_cursor_visible(over_chrome || forced || unfocused || wants_visible());
+}
+
+/// Whether the host cursor should currently be visible, combining guest hide
+/// state with transient overlay, chrome, and host-focus overrides.
+#[cfg(test)]
+pub(crate) fn host_cursor_should_be_visible() -> bool {
+    let over_chrome = OVER_CHROME.load(std::sync::atomic::Ordering::Acquire);
+    let forced = FORCED_VISIBLE.load(std::sync::atomic::Ordering::Acquire);
+    let unfocused = HOST_UNFOCUSED.load(std::sync::atomic::Ordering::Acquire);
+    over_chrome || forced || unfocused || wants_visible()
 }
 
 /// Set while one of Rosemary's own dialogs is up, which needs a pointer to
@@ -1597,5 +1627,52 @@ mod tests {
         let beam = unsafe { named_cursor(class, objc::sel::get("IBeamCursor")) };
         assert_eq!(arrow, again);
         assert_ne!(arrow, beam);
+    }
+
+    #[test]
+    fn focus_loss_and_overlay_preserve_guest_hidden_cursor_state() {
+        use std::sync::atomic::Ordering;
+
+        HIDDEN.store(0, Ordering::Release);
+        OVER_CHROME.store(false, Ordering::Release);
+        FORCED_VISIBLE.store(false, Ordering::Release);
+        HOST_UNFOCUSED.store(false, Ordering::Release);
+
+        // Guest hides the cursor for FPS/crosshair gameplay.
+        HIDDEN.store(1, Ordering::Release);
+        assert!(!wants_visible());
+        assert!(!host_cursor_should_be_visible());
+
+        // Fast Alt+Tab out reveals the host cursor without wiping guest state.
+        set_host_focused(false);
+        assert!(!wants_visible());
+        assert!(host_cursor_should_be_visible());
+
+        // Alt+Tab back in re-hides the host cursor automatically.
+        set_host_focused(true);
+        assert!(!wants_visible());
+        assert!(!host_cursor_should_be_visible());
+
+        // Opening the Insert overlay reveals the host cursor; closing restores
+        // the guest's hidden state.
+        force_visible(true);
+        assert!(!wants_visible());
+        assert!(host_cursor_should_be_visible());
+        force_visible(false);
+        assert!(!host_cursor_should_be_visible());
+
+        // Focus loss while overlay is open keeps cursor visible on return until
+        // the overlay itself closes.
+        force_visible(true);
+        set_host_focused(false);
+        set_host_focused(true);
+        assert!(host_cursor_should_be_visible());
+        force_visible(false);
+        assert!(!host_cursor_should_be_visible());
+
+        HIDDEN.store(0, Ordering::Release);
+        FORCED_VISIBLE.store(false, Ordering::Release);
+        HOST_UNFOCUSED.store(false, Ordering::Release);
+        OVER_CHROME.store(false, Ordering::Release);
     }
 }

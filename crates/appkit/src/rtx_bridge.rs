@@ -81,6 +81,7 @@ fn dispatch_overlay(event: OverlayEvent) -> bool {
 
 fn apply_cursor_capture_state(open: bool, window_id: Option<u32>) {
     if open {
+        crate::screen::cancel_focus_mouse_resync();
         crate::cursor::force_visible(true);
         if let Some(id) = window_id {
             crate::screen::release_relative_pointer(id);
@@ -92,7 +93,15 @@ fn apply_cursor_capture_state(open: bool, window_id: Option<u32>) {
         }
     } else {
         crate::cursor::force_visible(false);
-        crate::screen::apply_mouse_association();
+        crate::cursor::invalidate_host_cursor();
+        if !crate::screen::mouse_is_associated() {
+            crate::cursor::set_over_chrome(false);
+        }
+        if let Some(id) = window_id {
+            crate::screen::restore_mouse_lock_on_focus(id, false);
+        } else {
+            crate::screen::restore_mouse_lock_for_focused();
+        }
         crate::cursor::apply();
     }
 }

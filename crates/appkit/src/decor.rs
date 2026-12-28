@@ -678,31 +678,106 @@ fn close_of(layout: &BarLayout) -> Option<Rect> {
         .or_else(|| layout.parts.first().map(|(_, rect)| *rect))
 }
 
+/// Whether `pump` is already running on the video thread.
+static PUMPING: AtomicBool = AtomicBool::new(false);
+
+struct PumpGuard;
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        PUMPING.store(false, Ordering::Release);
+    }
+}
+
+/// Keep a titlebar or button-overlay layout strictly inside `[min_y, max_y]`
+/// (never negative `y` and never clipped off the top edge of the window).
+pub(crate) fn clamp_titlebar_layout(
+    mut layout: BarLayout,
+    min_y: f32,
+    max_window_height: f32,
+) -> BarLayout {
+    if layout.parts.is_empty() && layout.bounds.width <= 0.0 && layout.bounds.height <= 0.0 {
+        return layout;
+    }
+    let floor_y = min_y.max(0.0);
+    let max_y = if max_window_height > floor_y {
+        (max_window_height - layout.bounds.height).max(floor_y)
+    } else {
+        floor_y
+    };
+    let clamped_x = layout.bounds.x.max(0.0);
+    let clamped_y = layout.bounds.y.clamp(floor_y, max_y);
+    let dx = clamped_x - layout.bounds.x;
+    let dy = clamped_y - layout.bounds.y;
+    if dx != 0.0 || dy != 0.0 {
+        let shift = |rect: Rect| Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+        layout.bounds = shift(layout.bounds);
+        for (_, rect) in &mut layout.parts {
+            *rect = shift(*rect);
+        }
+        if let Some((origin, _)) = &mut layout.title {
+            *origin = Point::new(origin.x + dx, origin.y + dy);
+        }
+    }
+    // Guarantee no individual traffic-light rect ever extends above `floor_y`.
+    for (_, rect) in &mut layout.parts {
+        if rect.y < floor_y {
+            rect.y = floor_y;
+        }
+        if rect.x < 0.0 {
+            rect.x = 0.0;
+        }
+    }
+    layout
+}
+
+/// Clamp an overlaid traffic-light popup/subsurface into the parent window's
+/// non-negative bounds so it cannot clip off the top edge of the viewport.
+fn clamp_overlay_bounds(rect: Rect, parent_size: Option<(i32, i32)>) -> (i32, i32, i32, i32) {
+    let width = rect.width.ceil().max(1.0) as i32;
+    let height = rect.height.ceil().max(1.0) as i32;
+    let max_x = parent_size.map_or(i32::MAX, |(pw, _)| (pw - width).max(0));
+    let max_y = parent_size.map_or(i32::MAX, |(_, ph)| (ph - height).max(0));
+    let x = (rect.x.round() as i32).clamp(0, max_x);
+    let y = (rect.y.round() as i32).clamp(0, max_y);
+    (x, y, width, height)
+}
+
 /// A full-size content window's buttons moved to where its frame view puts
 /// the close button, `top` points below the SDL window's top; no buttons if
 /// that is above the frame, as AppKit hides them there.
-fn place_buttons(standard: BarLayout, window: Id, top: f32) -> BarLayout {
+fn place_buttons(standard: BarLayout, window: Id, top: f32, window_height: f32) -> BarLayout {
     let Some(close) = close_of(&standard) else {
-        return standard;
+        return clamp_titlebar_layout(standard, top, window_height);
     };
     let Some(at) = crate::window::close_button_position(window, f64::from(close.height)) else {
-        return standard;
+        return clamp_titlebar_layout(standard, top, window_height);
     };
+    // AppKit hides the buttons by placing the close button wholly above the
+    // frame; keep that deliberate hide, and clamp any partial top drift back
+    // inside the visible window.
+    if at.y + f64::from(close.height) <= 0.0 {
+        return BarLayout::default();
+    }
     let (dx, dy) = (at.x as f32 - close.x, top + at.y as f32 - close.y);
     let moved = |rect: Rect| Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
     let bounds = moved(standard.bounds);
     if bounds.y + bounds.height <= top {
         return BarLayout::default();
     }
-    BarLayout {
-        bounds,
-        parts: standard
-            .parts
-            .into_iter()
-            .map(|(part, rect)| (part, moved(rect)))
-            .collect(),
-        title: None,
-    }
+    clamp_titlebar_layout(
+        BarLayout {
+            bounds,
+            parts: standard
+                .parts
+                .into_iter()
+                .map(|(part, rect)| (part, moved(rect)))
+                .collect(),
+            title: None,
+        },
+        top,
+        window_height,
+    )
 }
 
 /// A full-screen window's facts as its reveal draws it: as if the window
@@ -738,9 +813,21 @@ fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &T
     }
 }
 
+/// Recompute chrome and titlebar layout immediately after a fullscreen,
+/// maximize, resize, style, or backing-scale transition on the video thread.
+pub(crate) fn refresh_now() {
+    if sdl3::video::is_video_thread() {
+        pump();
+    }
+}
+
 /// Bring every decorated window's chrome up to date, before the stores are
 /// composed.
 pub(crate) fn pump() {
+    if PUMPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _guard = PumpGuard;
     let config = config();
     wayland_pointer_events();
     if follow_system_theme() {
@@ -748,6 +835,13 @@ pub(crate) fn pump() {
     }
     let dark = DARK.load(Ordering::Relaxed);
     let mut live = Vec::new();
+    // Tear down any fullscreen reveal immediately once its window leaves
+    // fullscreen or hides, so a stale reveal popup never lags across transitions.
+    if let Some(reveal_window) = revealing_window()
+        && crate::window::facts(reveal_window).is_none_or(|f| !f.fullscreen || !f.shown)
+    {
+        end_reveal();
+    }
     let revealing = revealing_window();
     for window in crate::window::all() {
         let Some(mut facts) = crate::window::facts(window) else {
@@ -786,13 +880,16 @@ pub(crate) fn pump() {
         );
         let theme = theme();
         let points = width as f32;
+        let window_height = height as f32;
         // Asked outside the chromes' lock: the frame view may be the guest's.
         let buttons = titlebar.as_ref().filter(|_| overlaid).map(|bar| {
-            let height = overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
+            let bar_height =
+                overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
             place_buttons(
-                buttons_layout(bar, strip_height, height, points, theme),
+                buttons_layout(bar, strip_height, bar_height, points, theme),
                 window,
                 strip_height,
+                window_height,
             )
         });
         let painted = with_chromes(|chromes| {
@@ -820,7 +917,11 @@ pub(crate) fn pump() {
             let titlebar_layout = match &buttons {
                 Some(buttons) => buttons.clone(),
                 None => titlebar.as_ref().map_or_else(BarLayout::default, |bar| {
-                    bar.layout(Rect::new(0.0, 0.0, points, titlebar_height), theme)
+                    clamp_titlebar_layout(
+                        bar.layout(Rect::new(0.0, 0.0, points, titlebar_height), theme),
+                        0.0,
+                        window_height,
+                    )
                 }),
             };
             let strip_layout = strip.as_ref().map_or_else(BarLayout::default, |bar| {
@@ -1620,13 +1721,14 @@ fn step_overlays() {
             keep
         });
         for (window, sdl, rect, pixels, bar) in wanted {
-            let (x, y) = (rect.x.round() as i32, rect.y.round() as i32);
-            let (width, height) = (rect.width.ceil() as i32, rect.height.ceil() as i32);
+            let parent = sdl as sdl3::Window;
+            let parent_size = sdl3::video::window_size(parent);
+            let (x, y, width, height) = clamp_overlay_bounds(rect, parent_size);
+            let clamped_rect = Rect::new(x as f32, y as f32, width as f32, height as f32);
             let overlay = match overlays.entry(window) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let parent = sdl as sdl3::Window;
-                    let popup = match show_in_subsurface(parent, rect, &bar) {
+                    let popup = match show_in_subsurface(parent, clamped_rect, &bar) {
                         true => None,
                         false => {
                             // Not focusable: clicking a button leaves the
@@ -1650,8 +1752,8 @@ fn step_overlays() {
                     entry.insert(Overlay {
                         parent: sdl,
                         popup,
-                        rect,
-                        parent_size: sdl3::video::window_size(parent),
+                        rect: clamped_rect,
+                        parent_size,
                         generation: match popup {
                             Some(_) => 0,
                             None => pixels.generation,
@@ -1659,12 +1761,12 @@ fn step_overlays() {
                     })
                 }
             };
-            let moved = overlay.rect != rect;
-            overlay.rect = rect;
+            let moved = overlay.rect != clamped_rect;
+            overlay.rect = clamped_rect;
             let Some((popup, _)) = overlay.popup else {
                 if moved || overlay.generation != pixels.generation {
                     overlay.generation = pixels.generation;
-                    if !show_in_subsurface(sdl as sdl3::Window, rect, &bar) {
+                    if !show_in_subsurface(parent, clamped_rect, &bar) {
                         crate::window::trace(format_args!(
                             "the window buttons' subsurface could not be updated"
                         ));
@@ -1672,7 +1774,6 @@ fn step_overlays() {
                 }
                 continue;
             };
-            let parent_size = sdl3::video::window_size(sdl as sdl3::Window);
             if moved {
                 sdl3::video::set_window_size(popup, width, height);
             }
@@ -2487,5 +2588,69 @@ mod tests {
         assert_eq!(at(399, 299), R::ResizeBottomRight);
         assert_eq!(at(200, 1), R::ResizeTop);
         HIT_MAPS.lock().unwrap().as_mut().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn clamp_titlebar_layout_prevents_negative_origin_and_top_clipping() {
+        let shifted_up = BarLayout {
+            bounds: Rect::new(-6.0, -14.0, 74.0, 28.0),
+            parts: vec![
+                (Part::Close, Rect::new(6.0, -6.0, 12.0, 12.0)),
+                (Part::Minimize, Rect::new(26.0, -6.0, 12.0, 12.0)),
+                (Part::Zoom, Rect::new(46.0, -6.0, 12.0, 12.0)),
+            ],
+            title: Some((Point::new(100.0, -10.0), String::from("Onca"))),
+        };
+        let clamped = clamp_titlebar_layout(shifted_up, 0.0, 1200.0);
+        assert_eq!(clamped.bounds.x, 0.0);
+        assert_eq!(clamped.bounds.y, 0.0);
+        assert_eq!(clamped.rect_of(Part::Close).unwrap().y, 8.0);
+        assert_eq!(clamped.rect_of(Part::Minimize).unwrap().y, 8.0);
+        assert_eq!(clamped.rect_of(Part::Zoom).unwrap().y, 8.0);
+        assert_eq!(
+            clamped.rect_of(Part::Minimize).unwrap().x - clamped.rect_of(Part::Close).unwrap().x,
+            20.0
+        );
+        assert_eq!(clamped.title.as_ref().unwrap().0.y, 4.0);
+
+        // Strip inset floor keeps overlaid traffic lights below the menu strip.
+        let under_strip = BarLayout {
+            bounds: Rect::new(0.0, 4.0, 74.0, 28.0),
+            parts: vec![(Part::Close, Rect::new(12.0, 12.0, 12.0, 12.0))],
+            title: None,
+        };
+        let clamped_strip = clamp_titlebar_layout(under_strip, 24.0, 1200.0);
+        assert_eq!(clamped_strip.bounds.y, 24.0);
+        assert_eq!(clamped_strip.rect_of(Part::Close).unwrap().y, 32.0);
+
+        // Overshooting the bottom on a tiny transient window still clamps >= 0.
+        let tiny = BarLayout {
+            bounds: Rect::new(0.0, 50.0, 74.0, 28.0),
+            parts: vec![(Part::Close, Rect::new(12.0, 58.0, 12.0, 12.0))],
+            title: None,
+        };
+        let clamped_tiny = clamp_titlebar_layout(tiny, 0.0, 12.0);
+        assert_eq!(clamped_tiny.bounds.y, 0.0);
+
+        // Deliberately hidden layout stays empty.
+        let empty = clamp_titlebar_layout(BarLayout::default(), 0.0, 1200.0);
+        assert!(empty.parts.is_empty());
+        assert_eq!(empty.bounds.height, 0.0);
+    }
+
+    #[test]
+    fn clamp_overlay_bounds_keeps_traffic_lights_inside_parent_viewport() {
+        assert_eq!(
+            clamp_overlay_bounds(Rect::new(-8.0, -14.0, 74.0, 28.0), Some((1920, 1200))),
+            (0, 0, 74, 28)
+        );
+        assert_eq!(
+            clamp_overlay_bounds(Rect::new(1900.0, 1190.0, 74.0, 28.0), Some((1920, 1200))),
+            (1846, 1172, 74, 28)
+        );
+        assert_eq!(
+            clamp_overlay_bounds(Rect::new(12.0, 8.0, 74.0, 28.0), Some((1920, 1200))),
+            (12, 8, 74, 28)
+        );
     }
 }

@@ -93,6 +93,7 @@ pub fn pump(app: Id) {
             }
         }
         sdl3::pointer::service();
+        crate::screen::service_focus_mouse_resync(None, false);
     }
     service_presentation();
     crate::rtx_bridge::pump_backing_changes();
@@ -481,6 +482,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         Event::WindowDisplayChanged { window } => {
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             sdl3::video::window_display_changed(window, &window::sdl_windows());
+            let object = object_for(window);
+            if !object.is_null() {
+                window::invalidate_titlebar_layout(object);
+                window::fit_content_view(object);
+                crate::decor::refresh_now();
+            }
             post(window, window::DID_CHANGE_SCREEN);
         }
         Event::WindowResized {
@@ -500,6 +507,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // SAFETY: object resolves this SDL window's live NSWindow.
                 window::refresh_idle_opengl_clip(unsafe { window::sdl_window(object) });
                 window::fit_content_view(object);
+                crate::decor::refresh_now();
                 crate::screen::confine_pointer(object);
                 crate::screen::refresh_relative_pointer(window);
             }
@@ -524,6 +532,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // recompute pixel-sized viewports with this notification.
         Event::WindowBackingChanged { window } => {
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
+            let object = object_for(window);
+            if !object.is_null() {
+                window::invalidate_titlebar_layout(object);
+                window::fit_content_view(object);
+                crate::decor::refresh_now();
+            }
             post(window, window::DID_CHANGE_BACKING_PROPERTIES);
         }
         // Contents that did not change are not presented again on their own.
@@ -546,6 +560,13 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // is decided by the moves that follow.
             if entered {
                 crate::cursor::set_over_chrome(crate::decor::is_chrome_popup(window));
+                crate::cursor::invalidate_host_cursor();
+                if !crate::rtx_bridge::overlay_open()
+                    && !crate::decor::is_chrome_popup(window)
+                    && (!crate::screen::mouse_is_associated() || !crate::cursor::wants_visible())
+                {
+                    crate::screen::restore_mouse_lock_on_focus(window, true);
+                }
             }
             // A resize is performed from outside the client area. SDL reports
             // the resulting leave and re-entry as window events rather than
@@ -562,7 +583,8 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         Event::WindowFocus { window, gained } => {
             crate::decor::focus_changed(window, gained);
-            coreservices::process::set_in_front(window::has_host_focus());
+            let app_focused = window::has_host_focus();
+            coreservices::process::set_in_front(app_focused);
             // Control may be let go where this pump never hears of it.
             if !gained {
                 leave_edit_chord(0);
@@ -574,21 +596,33 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             let object = object_for(window);
             if !gained {
                 PRESSED_BUTTONS.store(0, std::sync::atomic::Ordering::Relaxed);
-                crate::screen::forget_recentring();
-                crate::screen::release_relative_pointer(window);
+                crate::cursor::set_over_chrome(false);
+                crate::screen::release_relative_pointer_on_focus_loss(window);
+                if !app_focused {
+                    crate::cursor::set_host_focused(false);
+                }
             }
             // A key popup over this window keeps key across the program
             // losing the host's focus and getting it back.
             let key = window::key_target(object);
             let _held = [object, key, main_window()].map(objc::arc::Held::new);
+            if gained {
+                crate::cursor::set_host_focused(true);
+            }
             if !object.is_null() && gained {
                 if key == object {
                     window::set_key_window(object);
                 }
                 // SDL drops relative mouse mode when focus goes, and a window
-                // made while the guest was disassociated never entered it.
-                crate::screen::apply_mouse_association();
-                crate::screen::confine_pointer(object);
+                // made while the guest was disassociated never entered it. Keep
+                // the cursor free while the in-game overlay is open.
+                if !crate::rtx_bridge::overlay_open() {
+                    crate::screen::restore_mouse_lock_on_focus(window, false);
+                    crate::screen::confine_pointer(object);
+                } else {
+                    crate::screen::cancel_focus_mouse_resync();
+                    crate::cursor::force_visible(true);
+                }
             }
             match gained {
                 true => {
@@ -718,6 +752,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             dy,
             buttons,
         } => {
+            crate::screen::service_focus_mouse_resync(Some(id), true);
             crate::cursor::mouse_moved();
             // A physical X11 pointer that starts outside its 1-pixel barrier
             // can move on one axis until it crosses the region again. The

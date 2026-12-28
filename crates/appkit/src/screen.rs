@@ -2425,6 +2425,242 @@ pub(crate) fn release_relative_pointer(window_id: u32) {
         .find(|window| sdl3::video::window_id(*window) == window_id)
     {
         clear_relative_pointer_lock(window);
+        if sdl3::video::relative_mouse_mode(window) {
+            sdl3::video::set_relative_mouse_mode(window, false);
+        }
+    }
+}
+
+/// Whether the host window should hold a relative mouse grab right now.
+/// Guest disassociation is preserved independently across transient focus loss
+/// and overlay pauses.
+pub(crate) fn host_should_lock_mouse(
+    guest_associated: bool,
+    window_focused: bool,
+    overlay_open: bool,
+) -> bool {
+    !guest_associated && window_focused && !overlay_open
+}
+
+/// Clamp or re-center a lock target inside a focused window's content region so
+/// X11 barriers and Wayland pointer locks always anchor inside the window.
+pub(crate) fn target_lock_point_in_window(
+    frozen_local: Option<(f32, f32)>,
+    width: i32,
+    height: i32,
+    content_top: f32,
+) -> (f32, f32) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let top = content_top.clamp(0.0, (h - 1.0).max(0.0));
+    if let Some((x, y)) = frozen_local
+        && x.is_finite()
+        && y.is_finite()
+        && x >= 1.0
+        && x <= (w - 2.0).max(1.0)
+        && y >= top + 1.0
+        && y <= (h - 2.0).max(top + 1.0)
+    {
+        return (x, y);
+    }
+    (w * 0.5, top + (h - top) * 0.5)
+}
+
+#[derive(Clone, Copy)]
+struct FocusLockResync {
+    window_id: u32,
+    deadline: std::time::Instant,
+    needs_pointer_entry: bool,
+}
+
+const FOCUS_RESYNC_WINDOW: std::time::Duration = std::time::Duration::from_millis(450);
+
+static FOCUS_RESYNC_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static FOCUS_RESYNC: std::sync::Mutex<Option<FocusLockResync>> = std::sync::Mutex::new(None);
+
+pub(crate) fn cancel_focus_mouse_resync() {
+    FOCUS_RESYNC_ARMED.store(false, std::sync::atomic::Ordering::Release);
+    *FOCUS_RESYNC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn arm_focus_mouse_resync(window_id: u32, needs_pointer_entry: bool) {
+    if crate::rtx_bridge::overlay_open()
+        || (mouse_is_associated() && crate::cursor::wants_visible())
+    {
+        cancel_focus_mouse_resync();
+        return;
+    }
+    *FOCUS_RESYNC.lock().unwrap_or_else(|e| e.into_inner()) = Some(FocusLockResync {
+        window_id,
+        deadline: std::time::Instant::now() + FOCUS_RESYNC_WINDOW,
+        needs_pointer_entry,
+    });
+    FOCUS_RESYNC_ARMED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn focus_resync_is_armed() -> bool {
+    FOCUS_RESYNC_ARMED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Release the host grab on focus loss without wiping the guest's requested
+/// disassociated/hidden cursor state.
+pub(crate) fn release_relative_pointer_on_focus_loss(window_id: u32) {
+    cancel_focus_mouse_resync();
+    forget_recentring();
+    release_relative_pointer(window_id);
+}
+
+/// Re-establish host relative mouse mode, cursor lock/center, and hidden cursor
+/// state after regaining focus or pointer re-entry (unless the overlay is open).
+pub(crate) fn restore_mouse_lock_on_focus(window_id: u32, pointer_entered: bool) {
+    if crate::rtx_bridge::overlay_open() {
+        cancel_focus_mouse_resync();
+        return;
+    }
+    SUSPENSION.store(suspension::NONE, std::sync::atomic::Ordering::Release);
+    let relative = !mouse_is_associated();
+    if relative {
+        crate::cursor::set_over_chrome(false);
+    }
+
+    let sdl = crate::window::sdl_windows().into_iter().find(|window| {
+        if window_id != 0 {
+            sdl3::video::window_id(*window) == window_id
+        } else {
+            sdl3::video::window_flags(*window) & sdl3::video::flags::INPUT_FOCUS != 0
+        }
+    });
+
+    let mut locked_ok = !relative;
+    if let Some(window) = sdl {
+        let focused = sdl3::video::window_flags(window) & sdl3::video::flags::INPUT_FOCUS != 0;
+        if host_should_lock_mouse(mouse_is_associated(), focused, false) {
+            sdl3::video::set_hint(sdl3::video::HINT_RELATIVE_CURSOR_VISIBLE, c"1");
+            if let Some((w, h)) = sdl3::video::window_size(window) {
+                let object = crate::event::object_for(sdl3::video::window_id(window));
+                let content_top = if !object.is_null() {
+                    crate::window::content_inset(object) as f32
+                } else {
+                    0.0
+                };
+                let origin = crate::window::global_position(window).unwrap_or((0, 0));
+                let frozen_local =
+                    crate::event::frozen_pointer().map(|pt| local_warp_point(pt, origin));
+                let target = target_lock_point_in_window(frozen_local, w, h, content_top);
+                let recentered = frozen_local.is_none_or(|pt| !same_point(pt, target));
+                if recentered {
+                    crate::event::warp_pointer(target.0, target.1);
+                }
+                let global = (target.0 + origin.0 as f32, target.1 + origin.1 as f32);
+                if recentered || !sdl3::video::relative_mouse_mode(window) {
+                    sdl3::video::warp_mouse_in_window(window, target.0, target.1);
+                    warp_physical(Some(window), global, target);
+                }
+            }
+            // Force a fresh Wayland/X11 relative-mode handshake if SDL's cached
+            // flag stayed set across a fast focus bounce without an active lock.
+            if sdl3::video::relative_mouse_mode(window) {
+                let has_lock = PREVIOUS_MOUSE_RECTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|(id, _)| *id == window as usize);
+                if pointer_entered || !has_lock {
+                    clear_relative_pointer_lock(window);
+                    sdl3::video::set_relative_mouse_mode(window, false);
+                }
+            }
+            if !sdl3::video::relative_mouse_mode(window) {
+                let _ = sdl3::video::set_relative_mouse_mode(window, true);
+            }
+            if sdl3::video::relative_mouse_mode(window) {
+                lock_at_frozen_pointer(window);
+                forget_relative_warp();
+                locked_ok = true;
+            }
+        }
+    }
+
+    crate::cursor::invalidate_host_cursor();
+    crate::cursor::apply();
+
+    // Keep a brief post-focus resync armed so delayed Wayland pointer entry or
+    // compositor activation finishes locking and hiding without requiring Esc.
+    let target_id = sdl.map(sdl3::video::window_id).unwrap_or(window_id);
+    if !locked_ok || !pointer_entered {
+        arm_focus_mouse_resync(target_id, !pointer_entered);
+    } else {
+        cancel_focus_mouse_resync();
+    }
+}
+
+/// Restore mouse lock on whichever window currently holds focus (used when
+/// closing the in-game overlay).
+pub(crate) fn restore_mouse_lock_for_focused() {
+    if crate::rtx_bridge::overlay_open() {
+        return;
+    }
+    let focused_id = crate::window::sdl_windows()
+        .into_iter()
+        .find(|w| sdl3::video::window_flags(*w) & sdl3::video::flags::INPUT_FOCUS != 0)
+        .map(sdl3::video::window_id)
+        .unwrap_or(0);
+    if focused_id != 0 {
+        restore_mouse_lock_on_focus(focused_id, false);
+    } else {
+        apply_mouse_association();
+    }
+}
+
+/// Complete any pending focus-regain mouse-lock / cursor-hide resync on the
+/// next pointer motion or frame pump tick after fast Alt+Tab.
+pub(crate) fn service_focus_mouse_resync(active_window_id: Option<u32>, pointer_event: bool) {
+    if !FOCUS_RESYNC_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if crate::rtx_bridge::overlay_open()
+        || (mouse_is_associated() && crate::cursor::wants_visible())
+    {
+        cancel_focus_mouse_resync();
+        return;
+    }
+    let pending = {
+        let mut slot = FOCUS_RESYNC.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = *slot else {
+            FOCUS_RESYNC_ARMED.store(false, std::sync::atomic::Ordering::Release);
+            return;
+        };
+        if std::time::Instant::now() >= state.deadline {
+            *slot = None;
+            FOCUS_RESYNC_ARMED.store(false, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        state
+    };
+    let target_id = active_window_id.unwrap_or(pending.window_id);
+    let sdl = crate::window::sdl_windows().into_iter().find(|window| {
+        if target_id != 0 {
+            sdl3::video::window_id(*window) == target_id
+        } else {
+            sdl3::video::window_flags(*window) & sdl3::video::flags::INPUT_FOCUS != 0
+        }
+    });
+    let Some(window) = sdl else {
+        return;
+    };
+    if sdl3::video::window_flags(window) & sdl3::video::flags::INPUT_FOCUS == 0 {
+        return;
+    }
+    let relative = !mouse_is_associated();
+    let needs_lock = relative && !sdl3::video::relative_mouse_mode(window);
+    if needs_lock || (pointer_event && pending.needs_pointer_entry) {
+        restore_mouse_lock_on_focus(sdl3::video::window_id(window), pointer_event);
+    } else if pointer_event {
+        crate::cursor::invalidate_host_cursor();
+        crate::cursor::apply();
+        cancel_focus_mouse_resync();
     }
 }
 
@@ -2437,6 +2673,12 @@ pub fn apply_mouse_association() {
     // Whatever it sets supersedes a release's suspension.
     SUSPENSION.store(suspension::NONE, std::sync::atomic::Ordering::Release);
     let relative = !mouse_is_associated();
+    if relative && crate::rtx_bridge::overlay_open() {
+        return;
+    }
+    if !relative {
+        cancel_focus_mouse_resync();
+    }
     // While associated, a live recentre or edge hold owns its window's
     // relative mode: Studio reasserts association mid-drag, and dropping the
     // recentre there turns each camera warp into real cursor movement. A
@@ -2460,12 +2702,17 @@ pub fn apply_mouse_association() {
     // already counts in `crate::cursor`. SDL's relative mode hides the pointer
     // itself, so the hint is what stops it from making that decision twice.
     sdl3::video::set_hint(sdl3::video::HINT_RELATIVE_CURSOR_VISIBLE, c"1");
+    let any_focused = crate::window::has_host_focus();
     let mut changed = false;
     for window in crate::window::sdl_windows() {
         if !relative {
             // Remove the X11 lock before SDL releases relative mode and the
             // guest's cursor position is restored.
             clear_relative_pointer_lock(window);
+        } else if any_focused
+            && sdl3::video::window_flags(window) & sdl3::video::flags::INPUT_FOCUS == 0
+        {
+            continue;
         }
         let owned =
             held == Some(sdl3::video::window_id(window)) || recentred == Some(window as usize);
@@ -2513,4 +2760,87 @@ pub fn apply_mouse_association() {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, key: u16) -> u8 {
     crate::keymap::scancode_of(key).is_some_and(sdl3::video::key_down) as u8
+}
+
+#[cfg(test)]
+mod focus_lock_tests {
+    use super::*;
+
+    #[test]
+    fn host_mouse_lock_tracks_guest_focus_and_overlay_independently() {
+        // Locked only when the guest disassociated the cursor, the window is
+        // focused, and the Insert overlay is closed.
+        assert!(host_should_lock_mouse(false, true, false));
+        assert!(!host_should_lock_mouse(false, false, false));
+        assert!(!host_should_lock_mouse(false, true, true));
+        assert!(!host_should_lock_mouse(false, false, true));
+        assert!(!host_should_lock_mouse(true, true, false));
+        assert!(!host_should_lock_mouse(true, false, false));
+        assert!(!host_should_lock_mouse(true, true, true));
+        assert!(!host_should_lock_mouse(true, false, true));
+    }
+
+    #[test]
+    fn focus_resync_arms_on_regain_and_respects_overlay_and_reassociation() {
+        cancel_focus_mouse_resync();
+        crate::rtx_bridge::set_overlay_open(false);
+        ASSOCIATED.store(true, std::sync::atomic::Ordering::Release);
+
+        // Guest disassociates cursor (crosshair lock active).
+        let rc = unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+        assert_eq!(rc, 0);
+        assert!(!mouse_is_associated());
+
+        // Focus loss releases the host grab without wiping guest disassociation.
+        release_relative_pointer_on_focus_loss(42);
+        assert!(!mouse_is_associated());
+        assert!(!focus_resync_is_armed());
+
+        // Regaining focus while overlay is closed arms post-focus Wayland resync.
+        arm_focus_mouse_resync(42, true);
+        assert!(focus_resync_is_armed());
+        assert!(!mouse_is_associated());
+
+        // Opening the Insert overlay cancels pending lock resync without
+        // wiping the guest's requested disassociated state.
+        crate::rtx_bridge::set_overlay_open(true);
+        service_focus_mouse_resync(Some(42), true);
+        assert!(!focus_resync_is_armed());
+        assert!(!mouse_is_associated());
+
+        // Closing the overlay preserves guest state; re-associating clears lock.
+        crate::rtx_bridge::set_overlay_open(false);
+        arm_focus_mouse_resync(42, false);
+        assert!(focus_resync_is_armed());
+        let rc = unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+        assert_eq!(rc, 0);
+        assert!(mouse_is_associated());
+        assert!(!focus_resync_is_armed());
+    }
+
+    #[test]
+    fn target_lock_point_keeps_in_content_cursor_and_recenters_escaped_cursor() {
+        assert_eq!(
+            target_lock_point_in_window(Some((420.0, 310.0)), 1920, 1200, 28.0),
+            (420.0, 310.0)
+        );
+        // Cursor that drifted into the titlebar, outside the window, or had no
+        // prior position re-centers inside the content region below the titlebar.
+        assert_eq!(
+            target_lock_point_in_window(Some((100.0, 10.0)), 1920, 1200, 28.0),
+            (960.0, 614.0)
+        );
+        assert_eq!(
+            target_lock_point_in_window(Some((-50.0, 500.0)), 1920, 1200, 0.0),
+            (960.0, 600.0)
+        );
+        assert_eq!(
+            target_lock_point_in_window(Some((2000.0, 1300.0)), 1920, 1200, 28.0),
+            (960.0, 614.0)
+        );
+        assert_eq!(
+            target_lock_point_in_window(None, 1920, 1200, 28.0),
+            (960.0, 614.0)
+        );
+    }
 }

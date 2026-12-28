@@ -62,6 +62,9 @@ pub struct Window {
     /// Guest confinement is measured in AppKit coordinates, not SDL coordinates.
     mouse_confinement: NSRect,
     miniaturized: usize,
+    /// Tracks host `SDL_WINDOW_MAXIMIZED` transitions so titlebar geometry
+    /// invalidates and refreshes when entering or leaving maximized state.
+    maximized: usize,
     /// `-representedURL`, an owned `NSURL` or null. `-representedFilename` is
     /// its path, as AppKit keeps the two as one property.
     represented_url: Id,
@@ -925,6 +928,14 @@ unsafe extern "C" fn frame_view_class(_receiver: Id, _sel: Sel, style_mask: usiz
     })
 }
 
+/// Drop any cached frame-view close-button layout so the next titlebar pump
+/// queries fresh geometry after a fullscreen, maximize, style, or scale change.
+pub(crate) fn invalidate_titlebar_layout(object: Id) {
+    if !object.is_null() {
+        window_of(object).close_button = None;
+    }
+}
+
 /// Where the frame view puts the close button's top left, in points from
 /// the frame's top left, for a button `height` points tall.
 ///
@@ -936,7 +947,16 @@ pub(crate) fn close_button_position(object: Id, height: CGFloat) -> Option<NSPoi
     if window.frame_view.is_null() {
         return None;
     }
+    // Fullscreen windows hide their standard titlebar; querying
+    // `-_closeButtonOrigin` there would cache the above-frame hidden sentinel
+    // and leave the traffic lights shifted upward after returning to windowed.
+    if !window.sdl.is_null() && is_fullscreen(window.sdl) {
+        return None;
+    }
     let (origin, frame_height) = match window.close_button {
+        Some((_, cached_height)) if !window.sdl.is_null() && cached_height <= 0.0 => {
+            tile_close_button(object)?
+        }
         Some(tiled) => tiled,
         None => tile_close_button(object)?,
     };
@@ -1743,8 +1763,11 @@ unsafe extern "C" fn init_with_content_rect(
     // rectangle does: the SDL window is the whole frame.
     let inset = inset_of(receiver, style_mask, false);
     window.inset = inset;
-    let content_size = rect.size;
-    let rect = frame_for_content(rect, inset);
+    let rect = clamp_titled_host_frame(receiver, frame_for_content(rect, inset));
+    let content_size = NSSize {
+        width: rect.size.width,
+        height: (rect.size.height - inset).max(0.0),
+    };
     window.requested = rect;
 
     let flags = creation_flags(style_mask, false, Api::Undecided);
@@ -2455,7 +2478,7 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
         set_fullscreen_frame(receiver, rect);
         return;
     }
-    let rect = host_for_frame(receiver, rect);
+    let rect = clamp_titled_host_frame(receiver, host_for_frame(receiver, rect));
     let window = window_of(receiver);
     window.requested = rect;
     let sdl = window.sdl;
@@ -2483,6 +2506,7 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
             height: f64::from(height.max(1)),
         },
     );
+    crate::decor::refresh_now();
     autosave_frame(receiver);
 }
 
@@ -2524,19 +2548,22 @@ unsafe extern "C" fn set_frame_origin(
         return;
     }
     let (w, h) = sdl3::video::window_size(sdl).unwrap_or((0, 0));
-    let rect = NSRect {
-        origin,
-        size: NSSize {
-            width: w as f64,
-            height: h as f64,
+    let rect = clamp_titled_host_frame(
+        receiver,
+        NSRect {
+            origin,
+            size: NSSize {
+                width: w as f64,
+                height: h as f64,
+            },
         },
-    };
-    window.requested = rect;
+    );
+    window_of(receiver).requested = rect;
     let (x, y, _, _) = crate::geometry::rect_to_sdl(rect);
     let (local_x, local_y) = local_position(sdl, x, y);
     trace!(
         "{receiver:p} origin ({:.0},{:.0}) -> sdl ({local_x},{local_y})",
-        origin.x, origin.y
+        rect.origin.x, rect.origin.y
     );
     sdl3::video::set_window_position(sdl, local_x, local_y);
     autosave_frame(receiver);
@@ -2556,20 +2583,41 @@ unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
         set_fullscreen_frame(receiver, rect);
         return;
     }
-    let window = window_of(receiver);
-    let size = NSSize {
+    let mask = window_of(receiver).style_mask;
+    let mut size = NSSize {
         width: size.width,
         height: size.height + inset,
     };
+    if mask & (style::TITLED | style::RESIZABLE) == (style::TITLED | style::RESIZABLE) {
+        let visible = visible_frame_of(receiver);
+        if visible.size.height > 0.0 && size.height > visible.size.height {
+            size.height = visible.size.height;
+        }
+    }
+    let window = window_of(receiver);
     window.requested.size = size;
     let sdl = window.sdl;
     if !sdl.is_null() {
         let (width, height) = ((size.width as i32).max(1), (size.height as i32).max(1));
         sdl3::video::set_window_size(sdl, width, height);
+        if let Some(mut host) = host_frame(receiver) {
+            host.size = NSSize {
+                width: f64::from(width),
+                height: f64::from(height),
+            };
+            let clamped = clamp_titled_host_frame(receiver, host);
+            if clamped.origin != host.origin {
+                let (x, y, _, _) = crate::geometry::rect_to_sdl(clamped);
+                let (local_x, local_y) = local_position(sdl, x, y);
+                sdl3::video::set_window_position(sdl, local_x, local_y);
+                window_of(receiver).requested = clamped;
+            }
+        }
         if sdl3::video::window_size(sdl) != Some((width, height)) {
-            window.size_pending = 1;
+            window_of(receiver).size_pending = 1;
         }
         fit_content_view_to(receiver, size);
+        crate::decor::refresh_now();
         autosave_frame(receiver);
     }
 }
@@ -3564,12 +3612,63 @@ unsafe extern "C" fn can_become_key(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).style_mask & (style::TITLED | style::RESIZABLE) != 0) as u8
 }
 
+/// Keep a titled window's top edge inside `visible`, shrinking a resizable one
+/// that would otherwise push its titlebar above the screen's top edge.
+fn clamp_titled_frame_to_visible(mut rect: NSRect, visible: NSRect, resizable: bool) -> NSRect {
+    if visible.size.width <= 0.0 || visible.size.height <= 0.0 {
+        return rect;
+    }
+    let top = visible.origin.y + visible.size.height;
+    if resizable && rect.size.height > visible.size.height {
+        rect.size.height = visible.size.height;
+    }
+    if rect.origin.y + rect.size.height > top {
+        rect.origin.y = top - rect.size.height;
+    }
+    rect
+}
+
+/// Apply visible-frame top clamping to a non-fullscreen titled toplevel.
+fn clamp_titled_host_frame(receiver: Id, rect: NSRect) -> NSRect {
+    let window = window_of(receiver);
+    if window.style_mask & style::TITLED == 0
+        || (!window.sdl.is_null()
+            && (presentation_of_sdl(window.sdl) != Presentation::Toplevel
+                || is_fullscreen(window.sdl)))
+    {
+        return rect;
+    }
+    let visible = visible_frame_of(receiver);
+    clamp_titled_frame_to_visible(rect, visible, window.style_mask & style::RESIZABLE != 0)
+}
+
+/// Compute the new SDL height after an inset change without overflowing the
+/// visible display height or resizing a fullscreen/maximized window.
+fn clamped_refit_height(
+    current_height: i32,
+    before_inset: f64,
+    after_inset: f64,
+    max_visible_height: Option<f64>,
+    host_owned_bounds: bool,
+) -> Option<i32> {
+    if host_owned_bounds || (after_inset - before_inset).abs() <= f64::EPSILON {
+        return None;
+    }
+    let mut height = (f64::from(current_height) + after_inset - before_inset).round();
+    if let Some(limit) = max_visible_height
+        && limit > 0.0
+    {
+        height = height.min(limit.floor());
+    }
+    Some((height as i32).max(1))
+}
+
 /// Keep a titled window's top edge on `screen`'s visible frame, shrinking a
 /// resizable one that is taller than it. A nil screen leaves `rect` alone.
 unsafe extern "C" fn constrain_frame_rect(
     receiver: Id,
     _sel: Sel,
-    mut rect: NSRect,
+    rect: NSRect,
     screen: Id,
 ) -> NSRect {
     let mask = window_of(receiver).style_mask;
@@ -3582,14 +3681,7 @@ unsafe extern "C" fn constrain_frame_rect(
             std::mem::transmute(objc::msg::entry_stret());
         f(screen, objc::sel::get("visibleFrame"))
     };
-    let top = visible.origin.y + visible.size.height;
-    if mask & style::RESIZABLE != 0 && rect.size.height > visible.size.height {
-        rect.size.height = visible.size.height;
-    }
-    if rect.origin.y + rect.size.height > top {
-        rect.origin.y = top - rect.size.height;
-    }
-    rect
+    clamp_titled_frame_to_visible(rect, visible, mask & style::RESIZABLE != 0)
 }
 
 /// An attached sheet is visible whether or not it has a window of its own:
@@ -3767,11 +3859,24 @@ unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
     // A program that edits the mask it read back hands the full-screen bit
     // along with it; that bit is the window's state, not a style to keep.
     let mask = mask & !style::FULL_SCREEN;
-    if window.style_mask != mask {
-        trace!("{receiver:p} style {:#x} -> {mask:#x}", window.style_mask);
+    let previous = window.style_mask;
+    if previous != mask {
+        trace!("{receiver:p} style {previous:#x} -> {mask:#x}");
     }
     window.style_mask = mask;
+    let chrome_bits = style::TITLED
+        | style::FULL_SIZE_CONTENT
+        | style::CLOSABLE
+        | style::MINIATURIZABLE
+        | style::RESIZABLE;
+    let chrome_changed = (previous ^ mask) & chrome_bits != 0;
+    if chrome_changed {
+        invalidate_titlebar_layout(receiver);
+    }
     apply_style(receiver);
+    if chrome_changed {
+        crate::decor::refresh_now();
+    }
 }
 
 /// The content size the guest last asked this window for, in the units
@@ -3827,13 +3932,32 @@ pub(crate) fn refit_inset(receiver: Id) {
         return;
     }
     window.inset = inset;
-    // A full-screen window's size is the screen's: nothing to keep.
-    if !is_fullscreen(sdl)
-        && let Some((width, height)) = sdl3::video::window_size(sdl)
-    {
-        let height = (f64::from(height) + inset - before).round() as i32;
-        window.requested.size.height += inset - before;
-        sdl3::video::set_window_size(sdl, width, height.max(1));
+    // Fullscreen and maximized windows have compositor-owned bounds; growing
+    // them by `+inset` would push the client-side titlebar above the screen.
+    let flags = sdl3::video::window_flags(sdl);
+    let host_owned_bounds =
+        flags & (sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MAXIMIZED) != 0;
+    if !host_owned_bounds && let Some((width, height)) = sdl3::video::window_size(sdl) {
+        let visible = visible_frame_of(receiver);
+        let max_height = (visible.size.height > 0.0).then_some(visible.size.height);
+        if let Some(next_height) =
+            clamped_refit_height(height, before, inset, max_height, host_owned_bounds)
+        {
+            let delta = f64::from(next_height - height);
+            window_of(receiver).requested.size.height =
+                (window_of(receiver).requested.size.height + delta).max(1.0);
+            sdl3::video::set_window_size(sdl, width, next_height);
+            if let Some(mut host) = host_frame(receiver) {
+                host.size.height = f64::from(next_height);
+                let clamped = clamp_titled_host_frame(receiver, host);
+                if clamped.origin != host.origin {
+                    let (x, y, _, _) = crate::geometry::rect_to_sdl(clamped);
+                    let (local_x, local_y) = local_position(sdl, x, y);
+                    sdl3::video::set_window_position(sdl, local_x, local_y);
+                    window_of(receiver).requested = clamped;
+                }
+            }
+        }
     }
     fit_content_view(receiver);
 }
@@ -4352,11 +4476,29 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
     let minimized = flags & sdl3::video::flags::MINIMIZED != 0;
     let changed = minimized != (window.miniaturized != 0);
     window.miniaturized = minimized as usize;
+    let maximized = flags & sdl3::video::flags::MAXIMIZED != 0;
+    let maximized_changed = maximized != (window.maximized != 0);
+    window.maximized = maximized as usize;
     if entered {
         window.fullscreen_frame = NSRect::default();
         window.fullscreen_transition = 0;
     }
-    refit_inset(receiver);
+    if entered || maximized_changed || changed {
+        window.close_button = None;
+    }
+    let restore_target = window_of(receiver).fullscreen_restore;
+    let will_restore = entered && !fullscreen && restore_target.size.width > 0.0;
+    if will_restore {
+        // Record the windowed chrome inset before restoring the saved frame so
+        // `refit_inset` does not first add `+inset` onto a display-sized window.
+        window_of(receiver).inset = content_inset(receiver);
+        let restore = std::mem::take(&mut window_of(receiver).fullscreen_restore);
+        // SDL's restore state and AppKit's restore frame are separate: a
+        // request from a will-enter callback must not overwrite the latter.
+        unsafe { set_frame(receiver, objc::sel::get("setFrame:"), restore) };
+    } else {
+        refit_inset(receiver);
+    }
     // SDL can report the new fullscreen state before it settles physical
     // window geometry. Recompute after clearing stale transition geometry.
     if entered {
@@ -4366,19 +4508,12 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
         crate::screen::confine_pointer(receiver);
         apply_mouse_confinement(receiver);
     }
-    let restore_target = window_of(receiver).fullscreen_restore;
-    if entered && !fullscreen && restore_target.size.width > 0.0 {
-        let restore = std::mem::take(&mut window_of(receiver).fullscreen_restore);
-        // SDL's restore state and AppKit's restore frame are separate: a
-        // request from a will-enter callback must not overwrite the latter.
-        unsafe { set_frame(receiver, objc::sel::get("setFrame:"), restore) };
-    }
     if entered && !changed {
         // Native AppKit settles geometry before -windowDidEnter/ExitFullScreen:.
         // SDL can deliver its resize/move events only after its state event, so
         // announce the settled AppKit geometry now and discard their later echoes.
-        let host_target = if !fullscreen && restore_target.size.width > 0.0 {
-            restore_target
+        let host_target = if will_restore {
+            window_of(receiver).requested
         } else {
             host_frame(receiver).unwrap_or_default()
         };
@@ -4391,6 +4526,11 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
         if !fullscreen {
             crate::event::post_for(receiver, DID_MOVE);
         }
+    } else if maximized_changed || changed {
+        fit_content_view(receiver);
+    }
+    if entered || maximized_changed || changed {
+        crate::decor::refresh_now();
     }
     autosave_frame(receiver);
     match (changed, minimized, entered, fullscreen) {
@@ -7005,5 +7145,100 @@ mod tests {
         objc::arc::release(view);
         assert!(window_of(window).first_responder.is_null());
         objc::arc::destroy_weak(&mut window_of(window).first_responder);
+    }
+
+    #[test]
+    fn titled_frame_clamping_prevents_top_edge_clipping_across_transitions() {
+        let visible = NSRect {
+            origin: NSPoint { x: 0.0, y: 44.0 },
+            size: NSSize {
+                width: 1920.0,
+                height: 1156.0,
+            },
+        };
+        // Full-height content + 28pt titlebar overflows top of visibleFrame.
+        let oversized = NSRect {
+            origin: NSPoint { x: 0.0, y: 44.0 },
+            size: NSSize {
+                width: 1920.0,
+                height: 1228.0,
+            },
+        };
+        let clamped_resizable = clamp_titled_frame_to_visible(oversized, visible, true);
+        assert_eq!(clamped_resizable.size.height, 1156.0);
+        assert_eq!(
+            clamped_resizable.origin.y + clamped_resizable.size.height,
+            visible.origin.y + visible.size.height
+        );
+
+        // Non-resizable titled window still anchors its top edge on-screen.
+        let clamped_fixed = clamp_titled_frame_to_visible(oversized, visible, false);
+        assert_eq!(clamped_fixed.size.height, 1228.0);
+        assert_eq!(
+            clamped_fixed.origin.y + clamped_fixed.size.height,
+            visible.origin.y + visible.size.height
+        );
+
+        // Floating window shifted above top edge pulls back to visible top.
+        let drifted = NSRect {
+            origin: NSPoint { x: 100.0, y: 500.0 },
+            size: NSSize {
+                width: 1280.0,
+                height: 740.0,
+            },
+        };
+        let pulled = clamp_titled_frame_to_visible(drifted, visible, true);
+        assert_eq!(pulled.size.height, 740.0);
+        assert_eq!(pulled.origin.y, 460.0);
+
+        // Normal in-bounds window and headless zero visibleFrame stay untouched.
+        let normal = NSRect {
+            origin: NSPoint { x: 100.0, y: 120.0 },
+            size: NSSize {
+                width: 1280.0,
+                height: 720.0,
+            },
+        };
+        assert_eq!(clamp_titled_frame_to_visible(normal, visible, true), normal);
+        assert_eq!(
+            clamp_titled_frame_to_visible(oversized, NSRect::default(), true),
+            oversized
+        );
+    }
+
+    #[test]
+    fn refit_inset_never_overshoots_visible_height_or_resizes_maximized_windows() {
+        // Exiting fullscreen on a maximized/fullscreen host-owned window must
+        // never push +28pt past display height.
+        assert_eq!(
+            clamped_refit_height(1200, 0.0, 28.0, Some(1200.0), true),
+            None
+        );
+        // Floating display-height window gaining a 28pt titlebar clamps to the
+        // visible screen height instead of growing to 1228.
+        assert_eq!(
+            clamped_refit_height(1200, 0.0, 28.0, Some(1200.0), false),
+            Some(1200)
+        );
+        // Floating smaller window grows cleanly by +28pt.
+        assert_eq!(
+            clamped_refit_height(720, 0.0, 28.0, Some(1156.0), false),
+            Some(748)
+        );
+        // Unchanged inset is a no-op.
+        assert_eq!(
+            clamped_refit_height(720, 28.0, 28.0, Some(1156.0), false),
+            None
+        );
+    }
+
+    #[test]
+    fn invalidate_titlebar_layout_clears_cached_close_button_across_transitions() {
+        crate::bootstrap();
+        let window =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        window_of(window).close_button = Some((NSPoint { x: 12.0, y: 900.0 }, 900.0));
+        invalidate_titlebar_layout(window);
+        assert_eq!(window_of(window).close_button, None);
     }
 }
