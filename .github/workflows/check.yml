@@ -12,8 +12,11 @@ concurrency:
 
 jobs:
   check:
-    name: Format, lint and test (metal + launcher)
+    name: Format, lint, SPIR-V & test (metal + launcher)
     runs-on: ubuntu-24.04
+    env:
+      SDL_VERSION: "3.4.22"
+      SDL_SHA256: 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
     steps:
       - uses: actions/checkout@v7
 
@@ -21,13 +24,38 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libcurl4-openssl-dev zlib1g-dev libxkbcommon-dev
+            build-essential cmake ninja-build pkg-config spirv-tools \
+            libcurl4-openssl-dev zlib1g-dev libxkbcommon-dev
+
+      - name: Build SDL 3.4.22 for headless tests
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL3-${SDL_VERSION}.tar.gz"
+          echo "${SDL_SHA256}  SDL3-${SDL_VERSION}.tar.gz" | sha256sum --check
+          tar -xzf "SDL3-${SDL_VERSION}.tar.gz"
+          cmake -G Ninja -S "SDL3-${SDL_VERSION}" -B sdl-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_DEPS_SHARED=ON \
+            -DSDL_STATIC=OFF \
+            -DSDL_TEST_LIBRARY=OFF
+          cmake --build sdl-build --parallel "$(nproc)"
+          cmake --install sdl-build --strip
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/sdl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Validate SPIR-V compute shaders
+        run: |
+          for spv in crates/metal/src/shaders/*.spv crates/metal/src/swapchain/shaders/*.spv; do
+            spirv-val "$spv"
+          done
 
       - name: Launcher tests
         run: |
@@ -41,4 +69,6 @@ jobs:
         run: cargo clippy -p metal --no-deps --all-targets --locked -- -D warnings
 
       - name: Test (metal)
-        run: cargo test -p metal --locked
+        env:
+          SDL_VIDEODRIVER: dummy
+        run: cargo test -p metal --locked -- --test-threads=1
