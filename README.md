@@ -1,6 +1,6 @@
 # onca-engine
 
-**`onca-engine`** is the custom Vulkan graphics and low-latency fork of [QuadraHQ/rosemary-fork](https://github.com/QuadraHQ/rosemary-fork) and upstream [microlift/rosemary](https://github.com/microlift/rosemary), built to power the [Onca](https://github.com/silverjagHQ/onca) Linux Roblox launcher (`rtx-ultra` branch).
+**`onca-engine`** is the custom Vulkan graphics and low-latency fork of [QuadraHQ/rosemary-fork](https://github.com/QuadraHQ/rosemary-fork) and upstream [microlift/rosemary](https://github.com/microlift/rosemary), built to power the [Onca](https://github.com/SilverJagHQ/onca) Linux Roblox launcher (`main` / `rtx-ultra`).
 
 All upstream macOS compatibility layer, Mach-O loader, AppKit, and Metal-to-Vulkan code remains licensed under **GPL-3.0** ([LICENSE](LICENSE)).
 
